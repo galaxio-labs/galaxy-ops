@@ -5,6 +5,22 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，
 并且本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.11.1-alpha] - 2026-12-19
+
+### 新增
+
+- **栈可禁止站点 `values` 覆盖托管变量**：`sys/setting/vars.yml` 的 `immutable:` 变量会保留在
+  `sys/merged_vars.yml` 并进入 localize 基线；也可在 `sys-prj.yml` 用 `locked_values:` 锁定
+  `system:` 段变量。站点 `values/sys_value.yml` / `values/value.yml` 尝试改写这些变量时，
+  `gops sys localize`（含 `prj upgrade` 的 localize 阶段）会在写 `.env` 前阻断并指出变量与来源文件，
+  避免升级成功但镜像 tag 被旧值压回。
+
+### 修复
+
+- **`immutable:` 变量不再在 `sys resolve` 后静默消失**：`sys/merged_vars.yml` 与 `.env` 保留其值，
+  `sys diff` / `localize` 的 `MUTABILITY` 列恢复显示 `immutable` / `system`（不再全显示 `module`）。
+- **值文件模板不再列出不可覆盖变量**，避免用户取消注释后触发 localize 阻断。
+
 ## [2.11.0-alpha] - 2026-11-09
 
 ### 新功能

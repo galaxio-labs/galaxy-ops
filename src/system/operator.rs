@@ -16,7 +16,7 @@ use super::{
 };
 use orion_infra::path::{ensure_path, make_clean_path};
 use orion_variate::update::DownloadOptions;
-use orion_vars::vars::{VarCollection, VarToValue};
+use orion_vars::vars::{ValueType, VarCollection, VarToValue};
 
 #[derive(Getters, Clone, Debug)]
 #[getset(get = "pub")]
@@ -171,6 +171,9 @@ impl SysOperator {
         val_path: SysValuePaths,
         options: LocalizeOptions,
     ) -> MainResult<()> {
+        // 站点 values 不得覆盖不可变变量（`immutable:` / `locked_values`）：
+        // 在写出任何东西（`.env` / 渲染文件）之前阻断，避免“升级成功但镜像被旧值压回”。
+        self.check_site_value_overrides(&val_path)?;
         //let value_path = self.value_path().ensure_exist().owe_res()?;
 
         self.conf.sys_localize((), options.clone()).await?;
@@ -187,19 +190,89 @@ impl SysOperator {
         self.paths.to_value_path()
     }
 
-    /// 系统解析出的默认值（`sys/merged_vars.yml` 的 `system:` 段）。
+    /// 系统解析出的变量定义：`sys/merged_vars.yml` 的 `immutable:` + `system:` 两段。
+    ///
+    /// - 反序列化不携带 mutability 字段，这里按段调用 `mark_vars_scope()` 恢复；
+    /// - `sys-prj.yml` 的 `locked_values` 中的 `system:` 变量按 `Immutable` 处理，
+    ///   与 `immutable:` 段同一语义（站点 values 不得覆盖）。
+    ///
+    /// `module:` 段不进入系统本地化基线（它只服务 `sys/setting` 的本地化）。
+    pub fn system_default_vars(&self) -> MainResult<VarCollection> {
+        let vars_file = self.paths.resolve_merged_vars_file();
+        if !vars_file.exists() {
+            return Ok(VarCollection::default());
+        }
+        let mut vars = VarCollection::load_yaml(&vars_file).source_resource()?;
+        vars.mark_vars_scope();
+        let mut defs = Vec::new();
+        for var in vars.immutable_vars() {
+            defs.push(var.clone().with_mut_immutable());
+        }
+        for var in vars.system_vars() {
+            let var = if self.conf.is_locked_value(var.name()) {
+                var.clone().with_mut_immutable()
+            } else {
+                var.clone().with_mut_system()
+            };
+            defs.push(var);
+        }
+        Ok(VarCollection::define(defs))
+    }
+
+    /// 系统解析出的默认值（`sys/merged_vars.yml` 的 `immutable:` + `system:` 段）。
     ///
     /// 用作本地化基线：值文件（`values/sys_value.yml` / `values/value.yml`）
     /// 可以只写需要覆盖的项，其余取系统默认值。缺少已解析变量时返回空字典。
     pub fn system_default_values(&self) -> MainResult<ValueDict> {
-        let vars_file = self.paths.resolve_merged_vars_file();
-        if !vars_file.exists() {
-            return Ok(ValueDict::default());
+        Ok(self.system_default_vars()?.value_dict())
+    }
+
+    /// 站点值文件（`values/sys_value.yml` / `values/value.yml`）若试图改写不可变变量则报错。
+    ///
+    /// 不可变变量包括 `sys/setting/vars.yml` 的 `immutable:` 段与 `sys-prj.yml` 的
+    /// `locked_values:` 列表。与栈默认值相同的项不算覆盖（不阻断）。
+    pub fn check_site_value_overrides(&self, val_path: &SysValuePaths) -> MainResult<()> {
+        let vars = self.system_default_vars()?;
+        if vars.immutable_vars().is_empty() {
+            return Ok(());
         }
-        Ok(VarCollection::load_yaml(&vars_file)
-            .source_resource()?
-            .system_vars()
-            .to_val())
+        let locked: Vec<(String, ValueType)> = vars
+            .immutable_vars()
+            .iter()
+            .map(|v| (v.name().to_uppercase(), v.value().clone()))
+            .collect();
+        let layers = [
+            val_path.sys_value_file(),
+            val_path.root().join(crate::const_vars::USER_VALUE_FILE),
+        ];
+        let mut violations = Vec::new();
+        for path in layers {
+            if !path.exists() {
+                continue;
+            }
+            let values = crate::project::load_value_file(&path)?;
+            for (key, value) in values.iter() {
+                if let Some((_, default)) = locked.iter().find(|(name, _)| name == key.as_str())
+                    && value != default
+                {
+                    violations.push(format!(
+                        "{} = {}（站点 {}，栈托管值 {}）",
+                        key.as_str(),
+                        value,
+                        path.display(),
+                        default
+                    ));
+                }
+            }
+        }
+        if violations.is_empty() {
+            return Ok(());
+        }
+        Err(crate::error::MainReason::logic_detail(format!(
+            "站点 values 覆盖了不可变变量（immutable / locked_values）：{}。\
+             请删除这些覆盖项后重试（栈托管变量由栈版本决定，不能被站点 values 改写）",
+            violations.join("；")
+        )))
     }
 
     /// 系统变量是否已解析（`sys/merged_vars.yml`，兼容旧名 `sys_vars.yml`）。
@@ -241,7 +314,10 @@ impl SysOperator {
              # 只取消注释需要覆盖的项并修改数值，其余取默认值。\n",
             self.paths.resolve_merged_vars_file().display()
         );
-        let defaults = self.system_default_values()?;
+        // 只列出可覆盖的 system 变量；immutable / locked 变量不出现在覆盖模板里，
+        // 避免用户取消注释后触发 localize 阻断。
+        let vars = self.system_default_vars()?;
+        let defaults = vars.system_vars().to_val();
         if defaults.is_empty() {
             return Ok(out);
         }
@@ -354,7 +430,7 @@ pub mod tests {
         tools::test_init,
         update::DownloadOptions,
     };
-    use orion_vars::vars::OriginDict;
+    use orion_vars::vars::{Mutability, OriginDict};
 
     use crate::{
         accessor::accessor_for_test,
@@ -364,7 +440,7 @@ pub mod tests {
             ModelSTD,
             depend::{Dependency, DependencySet},
         },
-        system::{SysKind, operator::SysOperator, spec::SysModelSpec},
+        system::{SysKind, SysValuePaths, operator::SysOperator, spec::SysModelSpec},
         types::{LocalizeOptions, RefUpdateable},
     };
     #[tokio::test]
@@ -821,6 +897,96 @@ pub mod tests {
         assert!(files.iter().any(|p| p.ends_with("sys/sys_model.yml")));
         assert!(!files.iter().any(|p| p.ends_with("mod_list.yml")));
         assert!(!files.iter().any(|p| p.ends_with("setting/list.yml")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_resolve_preserves_immutable_vars_and_mutability() -> MainResult<()> {
+        test_init();
+        let (prj_path, _proj) = compose_sys("sys_immutable_resolve")?;
+        std::fs::write(
+            prj_path.join("sys/setting/vars.yml"),
+            "immutable:\n\
+             - name: GATEWAY_TAG\n  value: v0.86.0-alpha\n\
+             system:\n\
+             - name: SERVICE_IMAGE\n  value: nginx:alpine\n\
+             module:\n\
+             - name: SETTING_ONLY\n  value: x\n",
+        )
+        .source_resource()?;
+
+        let proj = SysOperator::load(&prj_path)?;
+        proj.update_local(accessor_for_test(), &prj_path, &DownloadOptions::for_test())
+            .await?;
+
+        // immutable 段保留在 merged_vars.yml；module 段不进入解析基线
+        let merged =
+            std::fs::read_to_string(prj_path.join("sys/merged_vars.yml")).source_resource()?;
+        assert!(merged.contains("immutable:"), "{merged}");
+        assert!(merged.contains("GATEWAY_TAG"), "{merged}");
+        assert!(!merged.contains("SETTING_ONLY"), "{merged}");
+
+        // 加载后 mutability 按段恢复
+        let vars = proj.system_default_vars()?;
+        assert_eq!(vars.immutable_vars().len(), 1);
+        assert_eq!(vars.immutable_vars()[0].name(), "GATEWAY_TAG");
+        assert_eq!(
+            vars.immutable_vars()[0].mutability(),
+            &Mutability::Immutable
+        );
+        assert_eq!(vars.system_vars()[0].mutability(), &Mutability::System);
+        let values = proj.system_default_values()?;
+        assert_eq!(
+            values.get("GATEWAY_TAG").map(|v| v.to_string()).as_deref(),
+            Some("v0.86.0-alpha")
+        );
+
+        // 覆盖模板只列可覆盖的 system 变量
+        let reference = proj.value_reference()?;
+        assert!(
+            reference.contains("# SERVICE_IMAGE: nginx:alpine"),
+            "{reference}"
+        );
+        assert!(!reference.contains("GATEWAY_TAG"), "{reference}");
+
+        // 站点 values 覆盖 immutable 变量 → 明确报错；同值不算覆盖
+        let val_path = SysValuePaths::from(prj_path.join("values"));
+        proj.init_setting_value_in(val_path.clone())?;
+        std::fs::write(val_path.sys_value_file(), "GATEWAY_TAG: v0.76.0-alpha\n")
+            .source_resource()?;
+        let err = proj
+            .check_site_value_overrides(&val_path)
+            .expect_err("immutable override must be rejected");
+        assert!(
+            crate::error::user_message(&err).contains("GATEWAY_TAG"),
+            "{err:?}"
+        );
+        std::fs::write(val_path.sys_value_file(), "GATEWAY_TAG: v0.86.0-alpha\n")
+            .source_resource()?;
+        proj.check_site_value_overrides(&val_path)?;
+
+        // sys-prj.yml 的 locked_values 可锁定 system 变量
+        let mut conf = std::fs::read_to_string(prj_path.join("sys-prj.yml")).source_resource()?;
+        if !conf.ends_with('\n') {
+            conf.push('\n');
+        }
+        conf.push_str("locked_values:\n- SERVICE_IMAGE\n");
+        std::fs::write(prj_path.join("sys-prj.yml"), conf).source_resource()?;
+        let locked_proj = SysOperator::load(&prj_path)?;
+        let locked_vars = locked_proj.system_default_vars()?;
+        assert!(
+            locked_vars.system_vars().is_empty(),
+            "locked var is immutable now"
+        );
+        assert_eq!(locked_vars.immutable_vars()[1].name(), "SERVICE_IMAGE");
+        std::fs::write(val_path.sys_value_file(), "SERVICE_IMAGE: evil\n").source_resource()?;
+        let err = locked_proj
+            .check_site_value_overrides(&val_path)
+            .expect_err("locked override must be rejected");
+        assert!(
+            crate::error::user_message(&err).contains("SERVICE_IMAGE"),
+            "{err:?}"
+        );
         Ok(())
     }
 }

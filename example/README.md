@@ -132,7 +132,7 @@ System/Module Spec（共享定义）
 ```
 
 - `gops prj import` 把同一个系统导入多个项目
-- 每个项目在 `values/<system>/` 下维护客户值：**只需写要覆盖的项**，其余取系统默认值（`sys/merged_vars.yml` 的 `system:` 段）；`value.yml` 作为额外覆盖层
+- 每个项目在 `values/<system>/` 下维护客户值：**只需写要覆盖的项**，其余取系统默认值（`sys/merged_vars.yml` 的 `immutable:` / `system:` 段）；`value.yml` 作为额外覆盖层。栈托管的 `immutable:` 变量（或 `sys-prj.yml: locked_values`）不能覆盖，`sys localize` 遇到会阻断
 - `gops sys localize` / `gops mod localize` 渲染出本地化产物
 - 在项目内的系统目录执行 `gops sys localize` 时，会按上层 `ops-prj.yml` 直接使用 `values/<system>/`，不依赖 `<sys>/values` 符号链接是否完整
 
@@ -150,7 +150,7 @@ System（共享定义）              Ops Project（客户差异）
 密钥（密码/token）→ 运行时由 gops run start 从 ~/.galaxy/sec_value.yml 注入子进程环境，不落盘
 ```
 
-**规则**：`.env = 系统默认值（merged_vars.yml）+ values/sys_value.yml + values/value.yml`（后两者只需写要覆盖的项，仅非密钥配置）；密钥用 `${SEC_xxx}` 占位，不写进 `.env`。
+**规则**：`.env = 系统默认值（merged_vars.yml 的 immutable + system）+ values/sys_value.yml + values/value.yml`（后两者只需写要覆盖的项，仅非密钥配置；`immutable:` / `locked_values` 变量不可覆盖）；密钥用 `${SEC_xxx}` 占位，不写进 `.env`。
 
 理由：compose 文件保持“合法”，可随时 `docker compose config` 校验；**版本化的是值文件（配置），`.env` 只是非密钥配置的生成产物**；密钥走 `~/.galaxy/sec_value.yml`（`orion-sec` 运行时注入），不进版本库、不落盘。
 
@@ -171,7 +171,7 @@ knowlege/docker-compose/
 ├── sys/
 │   ├── sys_model.yml        # name: web-stack / kind: docker-compose
 │   ├── docker-compose.yaml  # 共享定义，用 ${NGINX_TAG}/${HTTP_PORT}/${SEC_DB_PASSWORD} 占位
-│   ├── setting/vars.yml     # 非密钥系统变量（system 段）
+│   ├── setting/vars.yml     # 非密钥系统变量（immutable / system 段）
 │   └── merged_vars.yml      # 聚合变量（sys resolve 生成，需入库）
 └── values/
     └── value.yml            # 客户覆盖（版本化）：只写要覆盖的项
@@ -229,7 +229,7 @@ gops run uninstall  # = docker compose down
 
 3. **`gops mod update` / `sys resolve`**：负责下载依赖、解析变量（生成 `sys/merged_vars.yml`）并初始化值文件。生成的 `values/sys_value.yml` 是**注释模板**（可用变量已注释，默认不生效）——取消注释需要覆盖的项即可，其余取系统默认值。该步骤**需要网络**（下载 `mod_list.yml` 指向的仓库、`artifact.yml` 指向的构件）。
 
-4. **`gops mod localize` / `sys localize`**：`sys localize` 在系统变量未解析时会**自动先 `resolve`**，再渲染 `.env`（= `sys/merged_vars.yml` 默认值 ⊕ `values/sys_value.yml` ⊕ `values/value.yml`，后两者可选、可只写要覆盖的项）；`--only` 跳过 resolve。`mod localize` 仍依赖先 `mod update`。
+4. **`gops mod localize` / `sys localize`**：`sys localize` 在系统变量未解析时会**自动先 `resolve`**，再渲染 `.env`（= `sys/merged_vars.yml` 的 immutable/system 默认值 ⊕ `values/sys_value.yml` ⊕ `values/value.yml`，后两者可选、可只写要覆盖的项；覆盖 `immutable:` / `locked_values` 变量会阻断 localize）；`--only` 跳过 resolve。`mod localize` 仍依赖先 `mod update`。
 
 5. **`gops prj import --path <path>`**：`path` 必须是一个**打包产物**（本地 `.tar.gz` 或 git/http 地址），**不是裸目录**。推荐直接用 `gops sys package` 生成（见上），它会先执行 `update` 解析变量再打包：
 

@@ -197,9 +197,11 @@ impl MMOperator {
             .source_logic()?;
         ctx.record("vars", paths.vars_path().display());
         //let vars = VarCollection::eval_from_file(&ValueDict::default(), paths.vars_path())
-        let vars = VarCollection::load_conf(paths.vars_path())
+        let mut vars = VarCollection::load_conf(paths.vars_path())
             .with(&ctx)
             .source_logic()?;
+        // 反序列化不携带 mutability 字段，按所在段（immutable/system/module）恢复。
+        vars.mark_vars_scope();
 
         let gxl_prj = GxlProject::load_from(paths.target_root()).with(&ctx)?;
         ctx.mark_suc();

@@ -129,6 +129,24 @@ pub fn mix_used_value(
     Ok(used.env_eval(&EnvDict::default()))
 }
 
+/// 把一层值文件（无 mutability 的 `ValueDict`）包装为 `OriginDict` 层。
+///
+/// 对已存在于 `baseline` 的键沿用其 mutability（否则 `OriginDict` 的默认值会把覆盖后的
+/// `MUTABILITY` 全写成 `module`；`immutable` 也会在 merge 时因 `is_mutable()` 被忽略/阻断）；
+/// 新键保持默认（`module`）。
+pub fn value_layer_origin(values: ValueDict, source: &str, baseline: &OriginDict) -> OriginDict {
+    let mut defs = Vec::with_capacity(values.len());
+    for (key, value) in values.iter() {
+        let def = VarDefinition::from((key.as_str(), value.clone()));
+        let def = match baseline.get(key.as_str()) {
+            Some(base) => def.with_mutability(base.mutability().clone()),
+            None => def,
+        };
+        defs.push(def);
+    }
+    OriginDict::from(VarCollection::define(defs)).with_origin(source)
+}
+
 /// 与 [`mix_used_value`] 同一套层合并，但**不做** `${VAR}` 展开。
 ///
 /// 供只读比对（`gops mod diff`）使用：与初始层同为未展开值，避免 `${VAR}` 展开带来伪变更。
@@ -145,13 +163,11 @@ pub fn mix_used_value_raw(
     // 加载用户值文件（如果存在）
     let user_value_path = mod_value.parent().unwrap().join(USER_VALUE_FILE);
     if user_value_path.exists() {
-        let mut user_dict = OriginDict::from(load_value_file(&user_value_path)?);
-        user_dict.set_source("mod-cust");
+        let user_dict = value_layer_origin(load_value_file(&user_value_path)?, "mod-cust", &used);
         used.merge(&user_dict);
     }
 
-    let mut mod_dict = OriginDict::from(load_value_file_opt(mod_value)?);
-    mod_dict.set_source("mod-setting");
+    let mod_dict = value_layer_origin(load_value_file_opt(mod_value)?, "mod-setting", &used);
     let mut global = options.raw_value().clone();
     global.set_source("global");
     used.merge(&mod_dict);
@@ -309,6 +325,56 @@ mod tests {
         );
         // 对照：`.env` 会对含空格的值加引号，注入子进程时则用原始值
         assert!(render_env(&dict).contains("MSG=\"hello world\""));
+    }
+
+    #[test]
+    fn test_value_layer_origin_preserves_mutability_and_blocks_immutable_override() {
+        test_init();
+        let vars = VarCollection::define(vec![
+            VarDefinition::from(("TAG", "v1")).with_mut_immutable(),
+            VarDefinition::from(("IMAGE", "img")).with_mut_system(),
+        ]);
+        let mut base = OriginDict::from(vars);
+        base.set_source("mod-default");
+
+        let mut values = ValueDict::new();
+        values.insert("tag", ValueType::from("v0"));
+        values.insert("image", ValueType::from("new-img"));
+        values.insert("extra", ValueType::from("x"));
+
+        let layer = value_layer_origin(values, "mod-setting", &base);
+        // 已有键沿用基线的 mutability；新键默认 module
+        assert_eq!(
+            layer.get("TAG").unwrap().mutability(),
+            &Mutability::Immutable
+        );
+        assert_eq!(
+            layer.get("IMAGE").unwrap().mutability(),
+            &Mutability::System
+        );
+        assert_eq!(
+            layer.get("EXTRA").unwrap().mutability(),
+            &Mutability::Module
+        );
+        assert_eq!(
+            layer.get("TAG").unwrap().origin().as_deref(),
+            Some("mod-setting")
+        );
+
+        base.merge(&layer);
+        // immutable 覆盖被忽略
+        assert_eq!(base.get("TAG").unwrap().value(), &ValueType::from("v1"));
+        // system 覆盖生效，且仍显示为 system（不被覆盖层写成 module）
+        assert_eq!(
+            base.get("IMAGE").unwrap().value(),
+            &ValueType::from("new-img")
+        );
+        assert_eq!(base.get("IMAGE").unwrap().mutability(), &Mutability::System);
+        assert_eq!(
+            base.get("IMAGE").unwrap().origin().as_deref(),
+            Some("mod-setting")
+        );
+        assert_eq!(base.get("EXTRA").unwrap().value(), &ValueType::from("x"));
     }
 
     #[test]

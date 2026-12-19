@@ -60,6 +60,11 @@ pub struct SysConf {
     /// 只指路、不含值；路径受系统根约束（见 `system::sec` 的安全校验）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     secrets: Option<SecretsConf>,
+    /// **站点禁止覆盖的变量名**（如镜像 tag）：即使变量声明在 `system:` 段，
+    /// 站点 `values/sys_value.yml` / `values/value.yml` 也不得改写它。
+    /// 与 `sys/setting/vars.yml` 的 `immutable:` 段同一语义；空则不写入。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    locked_values: Vec<String>,
 }
 
 /// `sys-prj.yml: secrets` —— 密钥文件声明。
@@ -365,6 +370,7 @@ impl SysConf {
             backup: Vec::new(),
             perms: None,
             secrets: None,
+            locked_values: Vec::new(),
         }
     }
 
@@ -421,6 +427,18 @@ impl SysConf {
     /// 密钥文件声明（`sys-prj.yml` 的 `secrets:` 节）；缺省 = 未声明，走 `.galaxy` 旧约定。
     pub fn secrets(&self) -> Option<&SecretsConf> {
         self.secrets.as_ref()
+    }
+
+    /// 禁止站点 values 覆盖的变量名（`sys-prj.yml` 的 `locked_values:` 节）。
+    pub fn locked_values(&self) -> &[String] {
+        &self.locked_values
+    }
+
+    /// 变量名是否在 `locked_values` 中（大小写不敏感）。
+    pub fn is_locked_value(&self, name: &str) -> bool {
+        self.locked_values
+            .iter()
+            .any(|locked| locked.eq_ignore_ascii_case(name))
     }
 }
 #[async_trait]
@@ -508,6 +526,7 @@ mod tests {
             backup: Vec::new(),
             perms: None,
             secrets: None,
+            locked_values: Vec::new(),
         };
         let yaml = serde_yaml::to_string(&with).unwrap();
         assert!(yaml.contains("pkg_exclude"), "yaml={yaml}");
@@ -534,6 +553,7 @@ mod tests {
             backup: Vec::new(),
             perms: None,
             secrets: None,
+            locked_values: Vec::new(),
         };
         let yaml = serde_yaml::to_string(&with).unwrap();
         assert!(yaml.contains("protect"), "yaml={yaml}");
@@ -556,6 +576,7 @@ mod tests {
             backup: Vec::new(),
             perms: None,
             secrets: None,
+            locked_values: Vec::new(),
         };
         assert!(conf.backup().is_empty(), "contract 不应被并入 backup");
 
@@ -569,6 +590,7 @@ mod tests {
             backup: vec![".wist".to_string()],
             perms: None,
             secrets: None,
+            locked_values: Vec::new(),
         };
         assert_eq!(conf2.backup(), &[".wist".to_string()][..]);
     }
@@ -610,6 +632,7 @@ mod tests {
             backup: Vec::new(),
             perms: None,
             secrets: None,
+            locked_values: Vec::new(),
         };
         let yaml = serde_yaml::to_string(&with).unwrap();
         assert!(yaml.contains("pkg_include"), "yaml={yaml}");
@@ -646,6 +669,7 @@ mod tests {
             backup: Vec::new(),
             perms: None,
             secrets: None,
+            locked_values: Vec::new(),
         };
         let yaml = serde_yaml::to_string(&with).unwrap();
         assert!(yaml.contains("contract"), "yaml={yaml}");
@@ -662,6 +686,40 @@ mod tests {
         assert!(conf.protect().is_empty());
         assert!(conf.contract().is_empty());
         assert!(conf.backup().is_empty());
+    }
+
+    #[test]
+    fn test_sys_conf_locked_values_roundtrip_and_case_insensitive() {
+        // 空 → 不写入 locked_values 节
+        let empty = SysConf::new(DependencySet::default());
+        let yaml = serde_yaml::to_string(&empty).unwrap();
+        assert!(!yaml.contains("locked_values"), "yaml={yaml}");
+
+        let conf: SysConf = serde_yaml::from_str(
+            "test_envs:\n  dep_root: ''\n  deps: []\nlocked_values:\n  - GATEWAY_TAG\n",
+        )
+        .unwrap();
+        assert_eq!(conf.locked_values(), &["GATEWAY_TAG".to_string()][..]);
+        assert!(conf.is_locked_value("gateway_tag"));
+        assert!(conf.is_locked_value("GATEWAY_TAG"));
+        assert!(!conf.is_locked_value("SERVICE_IMAGE"));
+
+        // 非空 → 写入并可回读
+        let with = SysConf {
+            test_envs: DependencySet::default(),
+            pkg_include: Vec::new(),
+            pkg_exclude: Vec::new(),
+            protect: Vec::new(),
+            contract: Vec::new(),
+            backup: Vec::new(),
+            perms: None,
+            secrets: None,
+            locked_values: vec!["GATEWAY_TAG".to_string()],
+        };
+        let yaml = serde_yaml::to_string(&with).unwrap();
+        assert!(yaml.contains("locked_values"), "yaml={yaml}");
+        let back: SysConf = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(back.locked_values(), &["GATEWAY_TAG".to_string()][..]);
     }
 
     #[test]

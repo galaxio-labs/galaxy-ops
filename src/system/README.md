@@ -105,7 +105,7 @@ gops run download/install/uninstall/start/stop/status/diagnose
 gops sys diff [--json]
 ```
 
-比对「初始层」（`merged_vars.yml` 的系统默认值，`origin=sys-defaults`）与「生效层」（⊕ `values/sys_value.yml`(`sys-setting`) ⊕ `values/value.yml`(`customer`)，均为**未展开**值，避免 `${VAR}` 带来伪变更），逐键列出：
+比对「初始层」（`merged_vars.yml` 的 `immutable:` + `system:` 两段，`origin=sys-defaults`）与「生效层」（⊕ `values/sys_value.yml`(`sys-setting`) ⊕ `values/value.yml`(`customer`)，均为**未展开**值，避免 `${VAR}` 带来伪变更），逐键列出：
 
 | 列 | 含义 |
 |---|---|
@@ -113,10 +113,34 @@ gops sys diff [--json]
 | `INITIAL` | 初始层取值（`-` 表示初始层无此键） |
 | `EFFECTIVE` | 生效值 |
 | `ORIGIN` | 生效值来自哪一层（`sys-defaults` / `sys-setting` / `customer`） |
-| `MUTABILITY` | 生效值的可变性（`merged_vars.yml` 不序列化可变性，故目前多为 `module`） |
+| `MUTABILITY` | 变量声明的可变性（`immutable` / `system` / `module`；覆盖层沿用初始层声明） |
 | `STATE` | `same` / `changed` / `added` / `removed`（表格只列非 `same` 行） |
 
 `localize` 结束时也会打印同一张表（无覆盖时打 `[OK] 值无覆盖`）。`gops mod diff` 同理，但按模型分组，初始层为 `mod/<model>/vars.yml`（`mod-default`），来源另有 `mod-setting`（`mod_value.yml`）与 `global`。
+
+### 不可覆盖变量（`immutable:` / `locked_values`）
+
+栈可以声明由栈版本托管、站点 `values` 不得覆盖的变量，两种写法等价：
+
+- `sys/setting/vars.yml` 的 `immutable:` 段（变量定义本身不可变）：
+
+  ```yaml
+  immutable:
+    - name: GATEWAY_TAG
+      value: v0.86.0-alpha
+  ```
+
+- `sys-prj.yml` 的 `locked_values:`（锁定已在 `system:` 段声明的变量）：
+
+  ```yaml
+  locked_values:
+    - GATEWAY_TAG
+  ```
+
+`immutable:` 变量会保留在 `sys/merged_vars.yml` 中并进入 localize 基线（导出到 `.env`）；
+站点 `values/sys_value.yml` / `values/value.yml` 若写入与栈值不同的不可覆盖变量，
+`gops sys localize` 会在写 `.env` 之前**阻断（非零退出）**并指出变量名与来源文件。
+`values/sys_value.yml` 的注释模板只列可覆盖的 `system:` 变量。
 
 ### 模块分组（gxl 系统）
 
@@ -126,7 +150,7 @@ gops sys diff [--json]
 [sys] 值变更 (1 项):
 KEY        INITIAL      EFFECTIVE    ORIGIN    MUTABILITY  STATE
 ------------------------------------------------------------------
-NGINX_TAG  1.25-alpine  1.27-alpine  customer  module      changed
+NGINX_TAG  1.25-alpine  1.27-alpine  customer  system      changed
 [mod: warp-parse] 值变更 (1 项):
 KEY  INITIAL  EFFECTIVE  ORIGIN       MUTABILITY  STATE
 ---------------------------------------------------------
@@ -261,9 +285,9 @@ secrets:
     ├── sys_model.yml       # 系统定义（name / model 可选 / kind / vender；kind 决定命令分派）
     ├── docker-compose.yaml # 纯 docker-compose 系统的 compose 定义（sys new 默认生成，用 ${VAR} 占位）
     ├── mod_list.yml        # 可选，缺失时视为空模块列表
-    ├── merged_vars.yml    # 聚合变量（sys resolve 生成：模块变量 ⊕ 系统变量，需入库）
+    ├── merged_vars.yml    # 聚合变量（sys resolve 生成：模块变量 ⊕ immutable/system 系统变量，需入库）
     ├── setting/
-    │   ├── vars.yml        # system 段变量定义（源，版本化）
+    │   ├── vars.yml        # immutable / system 变量定义（源，版本化）
     │   └── list.yml        # 可选，按模块的本地化列表；纯 docker-compose 系统可省略
     └── workflows/          # 可选，GXL 运维流；纯 docker-compose 系统可省略
 ```

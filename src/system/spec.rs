@@ -202,7 +202,8 @@ impl RefUpdateable<()> for SysModelSpec {
             if legacy_path.exists() {
                 std::fs::remove_file(&legacy_path).source_sys()?;
             }
-            let sys_vars = value.vars.merge_system(self.setting().vars().clone());
+            let sys_vars =
+                crate::system::merge_resolved_vars(value.vars, self.setting().vars().clone());
             sys_vars.save_yaml(&path).source_resource()?;
             // 迁移 `list.yml` 里旧布局的本地化目标（仅当文件仍是旧布局时重写）：
             // `sys/setting/list.yml` 的 dst 若是 `sys/mods/<mod>/<model>/local/`，

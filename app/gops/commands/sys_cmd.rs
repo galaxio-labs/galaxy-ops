@@ -545,29 +545,36 @@ impl SysCommandHandler {
     }
 
     /// 复现 `sys localize` 的层合并：
-    /// - 初始层 = 系统默认值（`sys/merged_vars.yml` 的 `system:` 段，`origin=sys-defaults`）；
+    /// - 初始层 = 系统默认值（`sys/merged_vars.yml` 的 `immutable:` + `system:` 段，`origin=sys-defaults`）；
     /// - 生效层 = 初始层 ⊕ `values/sys_value.yml`(`sys-setting`) ⊕ `values/value.yml`(`customer`)。
     ///
-    /// 返回的均为**未展开**值，直接可比对。
+    /// 返回的均为**未展开**值，直接可比对；初始层保留 mutability（`OriginDict::from(VarCollection)`），
+    /// 覆盖层沿用基线的 mutability，因此表里的 `MUTABILITY` 列能反映变量是否允许被站点覆盖。
     fn sys_value_layers(
         spec: &SysOperator,
         val_path: &SysValuePaths,
     ) -> MainResult<(OriginDict, OriginDict)> {
         let initial =
-            OriginDict::from(spec.system_default_values().err_conv()?).with_origin("sys-defaults");
+            OriginDict::from(spec.system_default_vars().err_conv()?).with_origin("sys-defaults");
         let mut dict = initial.clone();
 
         let value_file = val_path.sys_value_file();
         if value_file.exists() {
-            let mut sys_dict = OriginDict::from(load_value_file(&value_file)?);
-            sys_dict.set_source("sys-setting");
+            let sys_dict = galaxy_ops::project::value_layer_origin(
+                load_value_file(&value_file)?,
+                "sys-setting",
+                &dict,
+            );
             dict.merge(&sys_dict);
         }
 
         let user_value_file = val_path.root().join(USER_VALUE_FILE);
         if user_value_file.exists() {
-            let mut user_dict = OriginDict::from(load_value_file(&user_value_file)?);
-            user_dict.set_source("customer");
+            let user_dict = galaxy_ops::project::value_layer_origin(
+                load_value_file(&user_value_file)?,
+                "customer",
+                &dict,
+            );
             dict.merge(&user_dict);
         }
         Ok((initial, dict))
@@ -1582,6 +1589,8 @@ exit 0
         assert_eq!(row.initial(), Some("nginx:alpine"));
         assert_eq!(row.effective(), Some("custom:1"));
         assert_eq!(row.origin(), Some("customer"));
+        // 覆盖后仍显示变量声明的可变性（system 允许被站点覆盖；不再错误写成 module）
+        assert_eq!(row.mutability(), Some("system"));
         assert_eq!(row.state(), report::ValueState::Changed);
 
         // 未被覆盖的默认值不出现

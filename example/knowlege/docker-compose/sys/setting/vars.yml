@@ -4,7 +4,9 @@
 # 供 compose 文件（默认 `sys/docker-compose.yaml`）里的 `${VAR}` 消费；`.env` 位于系统根。
 #
 # 说明：
-#   - 只有 `system:` 段的变量会进入 merged_vars.yml 并最终导出到 .env；
+#   - `system:` 与 `immutable:` 段的变量会进入 merged_vars.yml 并最终导出到 .env；
+#   - `immutable:` 变量由栈版本托管：站点 values 不得覆盖（覆盖会被 `sys localize` 阻断）；
+#     也可以用 `sys-prj.yml: locked_values` 锁定已在 `system:` 段的变量；
 #   - 密钥（DB_PASSWORD / POSTGRES_PASSWORD）不要写在这里：compose 里用 ${SEC_xxx} 占位，
 #     运行时由 gops sys start 从 ~/.galaxy/sec_value.yml 注入，不落盘。
 system:

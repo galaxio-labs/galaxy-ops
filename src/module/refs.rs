@@ -201,6 +201,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use crate::module::{CpuArch, ModelSTD, OsCPE, RunSPC, refs::ModuleSpecRef};
+    use orion_vars::vars::Mutability;
 
     /// 写入一个可被 `MMOperator::load_from_model` 加载的最小模块内容目录。
     ///
@@ -333,6 +334,31 @@ module:
 
         let spec = r.get_target_spec().unwrap();
         assert!(spec.is_some(), "应能从旧布局回退加载模块");
+    }
+
+    #[test]
+    fn test_get_target_spec_restores_var_mutability() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sys_root = tmp.path().join("sys");
+        let mut r = ModuleSpecRef::from(
+            "redis2_mock",
+            "https://example.com",
+            ModelSTD::new(CpuArch::Arm, OsCPE::MAC14, RunSPC::Host),
+        );
+        let new = r.mod_dir(&sys_root);
+        let legacy = r.legacy_mod_dir(&sys_root);
+        write_mock_module(&new);
+        r.set_local_with_legacy(new, legacy);
+
+        let spec = r.get_target_spec().unwrap().unwrap();
+        let vars = spec.vars();
+        assert_eq!(vars.immutable_vars()[0].name(), "app_name");
+        assert_eq!(
+            vars.immutable_vars()[0].mutability(),
+            &Mutability::Immutable
+        );
+        assert_eq!(vars.system_vars()[0].mutability(), &Mutability::System);
+        assert_eq!(vars.module_vars()[0].mutability(), &Mutability::Module);
     }
 
     #[test]

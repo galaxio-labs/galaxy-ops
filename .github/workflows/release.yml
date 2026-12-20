@@ -165,15 +165,6 @@ jobs:
           prerelease: ${{ steps.channel.outputs.channel != 'stable' || contains(github.ref_name, '-pre') }}
           files: artifacts/*
 
-  # 把制品推到腾讯云 COS（对象存储），供中心 / CDN / 客户端按稳定 URL 拉取。
-  # 上传逻辑在 upload-cos.yml；该文件也支持 workflow_dispatch，可手动补传历史版本。
-  upload-cos:
-    name: Upload artifacts to Tencent COS
-    needs: [Release]
-    uses: ./.github/workflows/upload-cos.yml
-    with:
-      tag: ${{ github.ref_name }}
-    secrets: inherit
 
   update-gops-get-manifest:
     needs: [Release]

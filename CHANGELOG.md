@@ -5,6 +5,25 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，
 并且本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.12.0-alpha] - 2026-12-20
+
+### 新增
+
+- **系统级备份与恢复命令**（适用于没有 `ops-prj.yml` 的单系统栈 / 开发栈）：
+  - `gops sys backup [--output <archive>] [--keep 10] [--json]`：按当前系统 `sys-prj.yml: backup`
+    声明收集现场态；归档条目为系统根相对路径，默认落点到上一级目录
+    `<系统目录名>-backup-<时间戳>.tar.gz`，按前缀保留最近 `keep` 份；
+  - 归档内嵌 sha256 清单（`.gops-backup-manifest.json`）、权限 `0600`，含私钥/凭据的条目会点名提示；
+  - `gops sys restore <archive> | --latest [--list] [--dry-run]`：先校验清单
+    （篡改 / 清单外条目拒绝）再临时目录暂存 + rename 合并；恢复后 Linux docker-compose 系统
+    自动对齐 bind 挂载权限；
+  - 输出归档禁止落在系统目录内（避免把归档自己收进去）。
+- `prj backup` / `contract export` 的归档文件也统一为 `0600` 权限。
+
+### 修复
+
+- 恢复带清单的新格式归档时做完整性校验；旧版无清单归档保持向后兼容。
+
 ## [2.11.1-alpha] - 2026-12-19
 
 ### 新增

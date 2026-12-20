@@ -493,7 +493,7 @@ fn system_names(project: &OpsProject) -> Vec<String> {
 ///
 /// 尽力而为：失败只告警，不让一个已成功的恢复/升级变成失败。
 /// 输出走 **stderr**：`prj upgrade --json` 的 stdout 必须保持单行 JSON。
-fn apply_sys_perms(sys_dir: &Path) {
+pub(crate) fn apply_sys_perms(sys_dir: &Path) {
     if !cfg!(target_os = "linux") {
         return;
     }

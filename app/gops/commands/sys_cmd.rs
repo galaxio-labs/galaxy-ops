@@ -8,6 +8,7 @@ use galaxy_ops::error::MainResult;
 use galaxy_ops::infra::DfxArgsGetter;
 use galaxy_ops::module::ModelSTD;
 use galaxy_ops::module::model::MMOperator;
+use galaxy_ops::ops_prj::backup::{backup_system_root, list_archive, restore};
 use galaxy_ops::prelude::{ErrorConv, ErrorOwe};
 use galaxy_ops::project::load_value_file;
 use galaxy_ops::report;
@@ -162,6 +163,51 @@ pub struct SysPermsArgs {
     pub json: bool,
 }
 
+#[derive(Debug, Args, Getters)]
+pub struct SysBackupArgs {
+    #[clap(flatten)]
+    pub debug_log: DebugLogArgs,
+
+    #[arg(
+        short,
+        long = "output",
+        help = "输出归档路径（默认：../<系统目录名>-backup-<时间戳>.tar.gz）"
+    )]
+    pub output: Option<String>,
+
+    #[arg(
+        long,
+        default_value_t = 10,
+        help = "保留最近 N 份备份（默认 10；0 = 不清理）"
+    )]
+    pub keep: usize,
+
+    #[arg(long, help = "以 JSON 输出（便于脚本消费）")]
+    pub json: bool,
+}
+
+#[derive(Debug, Args, Getters)]
+pub struct SysRestoreArgs {
+    #[clap(flatten)]
+    pub debug_log: DebugLogArgs,
+
+    #[arg(help = "备份归档 (.tar.gz) 路径；配合 --latest 时可省略")]
+    pub archive: Option<String>,
+
+    #[arg(
+        long,
+        conflicts_with = "archive",
+        help = "从默认备份目录（系统目录上一级）取最新一份 <目录名>-backup-*.tar.gz"
+    )]
+    pub latest: bool,
+
+    #[arg(long, help = "只列出归档内容，不落地")]
+    pub list: bool,
+
+    #[arg(long, help = "预演：解包校验但不改动现场")]
+    pub dry_run: bool,
+}
+
 #[derive(Debug, Parser)]
 pub enum SysCmd {
     /// 创建新的系统操作符 (Create New System Operator)
@@ -220,6 +266,26 @@ pub enum SysCmd {
                      Usage: gops sys perms [--check|--apply] [--json]"
     )]
     Perms(SysPermsArgs),
+
+    /// 备份当前系统现场态 (Backup System Site State)
+    #[command(
+        about = "备份当前系统现场态 (Backup System Site State)",
+        long_about = "按当前系统 `sys-prj.yml: backup` 声明收集现场态到一个归档（含 sha256 清单），\
+                     默认落到上一级目录 `<系统目录名>-backup-<时间戳>.tar.gz`，并保留最近 `--keep` 份。\
+                     含私钥/凭据的条目会被点名；恢复用 `gops sys restore`。\
+                     Usage: gops sys backup [--output <path>] [--keep 10] [--json]"
+    )]
+    Backup(SysBackupArgs),
+
+    /// 恢复当前系统现场态 (Restore System Site State)
+    #[command(
+        about = "恢复当前系统现场态 (Restore System Site State)",
+        long_about = "把 `gops sys backup`（或兼容的）归档合并回当前系统目录：先解到临时目录再覆盖。\
+                     `--latest` 取默认备份目录里最新一份；`--list` 只列内容；`--dry-run` 解包校验不改现场。\
+                     恢复后若为 Linux docker-compose 系统，会自动对齐宿主 bind 挂载权限。\
+                     Usage: gops sys restore <archive> | --latest [--list] [--dry-run]"
+    )]
+    Restore(SysRestoreArgs),
 }
 
 // === DfxArgsGetter 实现 ===
@@ -269,6 +335,24 @@ impl DfxArgsGetter for SysDiffArgs {
 }
 
 impl DfxArgsGetter for SysPermsArgs {
+    fn debug_level(&self) -> usize {
+        self.debug_log.debug_level()
+    }
+    fn log_setting(&self) -> Option<String> {
+        self.debug_log.log_setting()
+    }
+}
+
+impl DfxArgsGetter for SysBackupArgs {
+    fn debug_level(&self) -> usize {
+        self.debug_log.debug_level()
+    }
+    fn log_setting(&self) -> Option<String> {
+        self.debug_log.log_setting()
+    }
+}
+
+impl DfxArgsGetter for SysRestoreArgs {
     fn debug_level(&self) -> usize {
         self.debug_log.debug_level()
     }
@@ -755,6 +839,109 @@ impl SysCommandHandler {
         out
     }
 
+    pub async fn handle_backup(args: SysBackupArgs) -> MainResult<()> {
+        galaxy_ops::infra::configure_dfx_logging(&args);
+        let current_dir = std::env::current_dir().source_resource()?;
+        let output = args.output.as_deref().map(PathBuf::from);
+        let report = backup_system_root(&current_dir, output.as_deref(), args.keep).err_conv()?;
+
+        if args.json {
+            let entries: Vec<_> = report
+                .entries
+                .iter()
+                .map(|entry| {
+                    serde_json::json!({
+                        "path": entry.path,
+                        "size": entry.size,
+                        "sha256": entry.sha256,
+                        "secret": entry.secret,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "archive": report.archive,
+                    "total_bytes": report.total_bytes(),
+                    "entries": entries,
+                    "pruned": report.pruned,
+                })
+            );
+            return Ok(());
+        }
+
+        println!(
+            "备份完成 → {}（{} 项，共 {} 字节）",
+            report.archive.display(),
+            report.entries.len(),
+            report.total_bytes()
+        );
+        for entry in &report.entries {
+            println!("  {}  {}  {}", entry.sha256, entry.size, entry.path);
+        }
+        let secrets: Vec<&str> = report.secret_entries().map(|e| e.path.as_str()).collect();
+        if !secrets.is_empty() {
+            println!("  ⚠ 含私钥/凭据 {} 项，请离机安全保管：", secrets.len());
+            for path in secrets {
+                println!("    {path}");
+            }
+        }
+        for old in &report.pruned {
+            println!("  清理过期份：{}", old.display());
+        }
+        println!("恢复命令：gops sys restore {}", report.archive.display());
+        Ok(())
+    }
+
+    pub async fn handle_restore(args: SysRestoreArgs) -> MainResult<()> {
+        galaxy_ops::infra::configure_dfx_logging(&args);
+        let current_dir = std::env::current_dir().source_resource()?;
+        let archive = if args.latest {
+            latest_system_backup(&current_dir)?
+        } else if let Some(path) = args.archive.as_deref() {
+            PathBuf::from(path)
+        } else {
+            return Err(galaxy_ops::error::MainReason::logic_detail(
+                "需要指定备份归档，或使用 --latest 取最新一份",
+            ));
+        };
+
+        if args.list {
+            for path in list_archive(&archive).err_conv()? {
+                println!("{path}");
+            }
+            return Ok(());
+        }
+
+        let sys_prj = current_dir.join("sys-prj.yml");
+        if !sys_prj.is_file() {
+            return Err(galaxy_ops::error::MainReason::logic_detail(format!(
+                "当前目录不是系统根（缺少 {}）：请先 cd 到要恢复的系统目录",
+                sys_prj.display()
+            )));
+        }
+
+        let report = restore(&current_dir, &archive, args.dry_run).err_conv()?;
+        if report.dry_run {
+            println!(
+                "预演（未改动现场）→ {}（将还原 {} 个顶层条目：{}）",
+                report.root.display(),
+                report.entries.len(),
+                report.entries.join("、")
+            );
+        } else {
+            println!(
+                "已还原 → {}（{} 个顶层条目：{}）",
+                report.root.display(),
+                report.entries.len(),
+                report.entries.join("、")
+            );
+            // 恢复会把备份里的文件按解包账号落地；bind 挂载的非 root 容器可能读/写不了。
+            crate::commands::prj_cmd::apply_sys_perms(&current_dir);
+        }
+        Ok(())
+    }
+
     pub async fn handle_diff(args: SysDiffArgs) -> MainResult<()> {
         galaxy_ops::infra::configure_dfx_logging(&args);
         let current_dir = std::env::current_dir().expect("无法获取当前目录");
@@ -904,8 +1091,41 @@ impl SysCommandHandler {
             SysCmd::Localize(args) => Self::handle_localize(args).await,
             SysCmd::Diff(args) => Self::handle_diff(args).await,
             SysCmd::Perms(args) => Self::handle_perms(args).await,
+            SysCmd::Backup(args) => Self::handle_backup(args).await,
+            SysCmd::Restore(args) => Self::handle_restore(args).await,
         }
     }
+}
+
+/// 在系统目录上一级找最新一份默认命名的系统备份 `<目录名>-backup-*.tar.gz`。
+fn latest_system_backup(sys_root: &Path) -> MainResult<PathBuf> {
+    let name = sys_root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("system");
+    let prefix = format!("{name}-backup-");
+    let dir = sys_root.parent().unwrap_or(sys_root);
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir(dir)
+        .source_resource()?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|file| file.to_str())
+                    .is_some_and(|file| file.starts_with(&prefix) && file.ends_with(".tar.gz"))
+        })
+        .collect();
+    candidates.sort();
+    candidates.pop().ok_or_else(|| {
+        galaxy_ops::error::MainReason::logic_detail(format!(
+            "{} 下没有找到 {}*.tar.gz 备份",
+            dir.display(),
+            prefix
+        ))
+    })
 }
 
 fn read_version(root: &Path) -> String {
@@ -985,6 +1205,146 @@ mod tests {
         });
         let result = SysCommandHandler::execute(new_cmd).await;
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_sys_backup_and_restore_args_parse() {
+        let backup = SysCmd::try_parse_from(["gops", "backup", "--keep", "3", "--json"])
+            .expect("parse sys backup");
+        match backup {
+            SysCmd::Backup(args) => {
+                assert_eq!(args.keep, 3);
+                assert!(args.json);
+                assert!(args.output.is_none());
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let restore = SysCmd::try_parse_from(["gops", "restore", "--latest", "--dry-run"])
+            .expect("parse sys restore");
+        match restore {
+            SysCmd::Restore(args) => {
+                assert!(args.latest);
+                assert!(args.dry_run);
+                assert!(args.archive.is_none());
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        // 位置参数归档与 --latest 互斥。
+        assert!(SysCmd::try_parse_from(["gops", "restore", "a.tar.gz", "--latest"]).is_err());
+        let listed =
+            SysCmd::try_parse_from(["gops", "restore", "a.tar.gz", "--list"]).expect("parse list");
+        assert!(matches!(listed, SysCmd::Restore(_)));
+    }
+
+    #[test]
+    fn test_sys_latest_backup_picks_newest_matching() {
+        let temp_dir = tempdir().unwrap();
+        let sys_dir = temp_dir.path().join("demo-stack");
+        std::fs::create_dir_all(&sys_dir).unwrap();
+        let older = temp_dir
+            .path()
+            .join("demo-stack-backup-20260101-000000.tar.gz");
+        let newer = temp_dir
+            .path()
+            .join("demo-stack-backup-20260102-000000.tar.gz");
+        let other = temp_dir
+            .path()
+            .join("other-stack-backup-20991231-000000.tar.gz");
+        std::fs::write(&older, b"old").unwrap();
+        std::fs::write(&newer, b"new").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        assert_eq!(latest_system_backup(&sys_dir).unwrap(), newer);
+    }
+
+    #[tokio::test]
+    async fn test_sys_restore_refuses_directory_without_sys_prj() {
+        once_init_log();
+        let temp_dir = tempdir().unwrap();
+        let _wd = WorkDirWithLock::change(temp_dir.path());
+        let err = SysCommandHandler::handle_restore(SysRestoreArgs {
+            debug_log: DebugLogArgs {
+                debug: 0,
+                log: None,
+            },
+            archive: Some("dummy.tar.gz".to_string()),
+            latest: false,
+            list: false,
+            dry_run: false,
+        })
+        .await
+        .expect_err("restore outside system root must fail");
+        assert!(format!("{err}").contains("不是系统根"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_sys_backup_restore_round_trip_through_cli_handlers() {
+        once_init_log();
+        let temp_dir = tempdir().unwrap();
+        let sys_dir = temp_dir.path().join("demo-stack");
+        std::fs::create_dir_all(sys_dir.join("identity/cred/signing/roots")).unwrap();
+        std::fs::create_dir_all(sys_dir.join("configs/cred")).unwrap();
+        std::fs::write(
+            sys_dir.join("sys-prj.yml"),
+            "test_envs:\n  dep_root: ''\n  deps: []\nbackup:\n  - configs\n  - identity/cred\n",
+        )
+        .unwrap();
+        std::fs::write(sys_dir.join("configs/cred/cred.toml"), "x=1\n").unwrap();
+        let root_state = sys_dir.join("identity/cred/signing/issuer-roots.json");
+        std::fs::write(&root_state, r#"{"roots":[]}"#).unwrap();
+        let root_key = sys_dir.join("identity/cred/signing/roots/root-2.key");
+        std::fs::write(
+            &root_key,
+            "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+
+        let _wd = WorkDirWithLock::change(&sys_dir);
+        SysCommandHandler::handle_backup(SysBackupArgs {
+            debug_log: DebugLogArgs {
+                debug: 0,
+                log: None,
+            },
+            output: None,
+            keep: 10,
+            json: false,
+        })
+        .await
+        .expect("backup");
+
+        // 模拟 identity 丢失，--latest --dry-run 不改现场，再正式恢复。
+        std::fs::remove_dir_all(sys_dir.join("identity")).unwrap();
+        SysCommandHandler::handle_restore(SysRestoreArgs {
+            debug_log: DebugLogArgs {
+                debug: 0,
+                log: None,
+            },
+            archive: None,
+            latest: true,
+            list: false,
+            dry_run: true,
+        })
+        .await
+        .expect("dry run restore");
+        assert!(!root_state.exists());
+
+        SysCommandHandler::handle_restore(SysRestoreArgs {
+            debug_log: DebugLogArgs {
+                debug: 0,
+                log: None,
+            },
+            archive: None,
+            latest: true,
+            list: false,
+            dry_run: false,
+        })
+        .await
+        .expect("restore");
+        assert!(root_state.exists());
+        assert!(
+            std::fs::read_to_string(&root_key)
+                .expect("restored key")
+                .contains("PRIVATE KEY")
+        );
     }
 
     #[test]

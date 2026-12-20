@@ -6,7 +6,6 @@
 //! - `export`：把各系统 `contract:` 列出的内容打成一个归档（日期时间命名），用于交付 / 迁移 / 存档；
 //! - `import`：把归档里的契约内容合并回现场（先解到临时再覆盖），**幂等**。
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use flate2::Compression;
@@ -14,7 +13,9 @@ use flate2::write::GzEncoder;
 
 use crate::const_vars::SYS_PRJ_CONF_FILE_V2;
 use crate::error::MainReason;
-use crate::ops_prj::backup::{append_entry, collect_matching, prune_prefixed, restore};
+use crate::ops_prj::backup::{
+    append_entry, collect_matching, create_archive_file, prune_prefixed, restore,
+};
 use crate::ops_prj::prelude::*;
 use crate::ops_prj::project::OpsProject;
 use crate::project::expand_process_env;
@@ -60,7 +61,7 @@ impl OpsProject {
         let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
         let archive = target.join(format!("{name}-contract-{ts}.tar.gz"));
 
-        let file = File::create(&archive).source_resource().with(&archive)?;
+        let file = create_archive_file(&archive)?;
         let encoder = GzEncoder::new(file, Compression::default());
         let mut tar = tar::Builder::new(encoder);
 

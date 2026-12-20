@@ -9,13 +9,15 @@
 //! 2. **原子**：还原先解到临时目录，再合并回现场；中途失败不会留下半截目标。
 //! 3. **没声明就保守**：不在 `backup` 里的路径不收；也不删（收与删是两件事）。
 
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::path::{Component, Path, PathBuf};
 
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs::File;
 
 use crate::const_vars::SYS_PRJ_CONF_FILE_V2;
 use crate::error::MainReason;
@@ -24,6 +26,23 @@ use crate::ops_prj::project::OpsProject;
 use crate::project::expand_process_env;
 use crate::system::SysConf;
 use crate::system::pack::{compile_path_patterns, path_matches};
+
+/// 系统级归档内嵌的清单路径（保留名，不会被合并回现场）。
+const BACKUP_MANIFEST_PATH: &str = ".gops-backup-manifest.json";
+const BACKUP_MANIFEST_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupManifest {
+    version: u32,
+    entries: Vec<BackupManifestEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupManifestEntry {
+    path: String,
+    size: u64,
+    sha256: String,
+}
 
 /// 备份里的一个条目（相对**项目根**的路径）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +86,201 @@ pub struct RestoreReport {
     pub root: PathBuf,
     pub entries: Vec<String>,
     pub dry_run: bool,
+}
+
+/// `gops sys backup`：按**当前系统** `sys-prj.yml: backup` 收集现场态。
+///
+/// 与 `prj backup` 的差异：归档条目是**系统根相对路径**（不带系统名前缀），
+/// 默认落点在系统目录上一级（`../<系统目录名>-backup-<时间戳>.tar.gz`），
+/// 可直接用 `gops sys restore` 合并回同一系统目录。
+pub fn backup_system_root(
+    sys_root: &Path,
+    output: Option<&Path>,
+    keep: usize,
+) -> MainResult<BackupReport> {
+    let conf_file = sys_root.join(SYS_PRJ_CONF_FILE_V2);
+    let conf = SysConf::load_conf(&conf_file)
+        .source_resource()
+        .with(&conf_file)?;
+    let include = compile_path_patterns(conf.backup(), "backup")?;
+    if include.is_empty() {
+        return Err(MainReason::logic_detail(format!(
+            "{} 没有声明 `backup:`，无法备份；先列出要收的路径",
+            conf_file.display()
+        )));
+    }
+
+    let sys_name = sys_root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("system");
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let default_dir = sys_root.parent().unwrap_or(sys_root);
+    // 相对输出路径按系统根解析（CLI 的 cwd 就是系统根）；`../...` 可以正常落到外部。
+    let archive = match output {
+        Some(path) if path.is_absolute() => path.to_path_buf(),
+        Some(path) => sys_root.join(path),
+        None => default_dir.join(format!("{sys_name}-backup-{ts}.tar.gz")),
+    };
+    let archive = normalize_lexical(&archive);
+    let out_dir = archive
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    ensure_path(out_dir).source_resource().with(out_dir)?;
+    ensure_archive_outside_system(sys_root, &archive)?;
+
+    // 先收集匹配，再创建归档文件：即使输出位于系统目录内也不会把自己打包进去（且下方已拒绝）。
+    let rels = collect_matching(sys_root, &include, &[])?;
+    if rels.is_empty() {
+        return Err(MainReason::logic_detail(format!(
+            "{} 的 `backup:` 声明没有命中任何文件；检查 sys-prj.yml: backup",
+            conf_file.display()
+        )));
+    }
+    let mut entries = Vec::with_capacity(rels.len());
+    for rel in &rels {
+        let abs = sys_root.join(rel);
+        let arc = rel.to_string_lossy().to_string();
+        entries.push(entry_info(&arc, &abs)?);
+    }
+    let manifest = BackupManifest {
+        version: BACKUP_MANIFEST_VERSION,
+        entries: entries
+            .iter()
+            .map(|entry| BackupManifestEntry {
+                path: entry.path.clone(),
+                size: entry.size,
+                sha256: entry.sha256.clone(),
+            })
+            .collect(),
+    };
+
+    // 先写同目录临时文件 + fsync + rename；失败不留半截归档。
+    let file_name = archive
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("backup.tar.gz");
+    let tmp_archive = out_dir.join(format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    if let Err(err) = write_system_archive(&tmp_archive, sys_root, &rels, &manifest) {
+        let _ = std::fs::remove_file(&tmp_archive);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_archive, &archive) {
+        let _ = std::fs::remove_file(&tmp_archive);
+        return Err(MainReason::logic_detail(format!(
+            "rename {} -> {} failed: {err}",
+            tmp_archive.display(),
+            archive.display()
+        )));
+    }
+    let pruned = prune_prefixed(&archive, &format!("{sys_name}-backup-"), keep)?;
+    Ok(BackupReport {
+        archive,
+        entries,
+        pruned,
+    })
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn ensure_archive_outside_system(sys_root: &Path, archive: &Path) -> MainResult<()> {
+    let root = std::fs::canonicalize(sys_root)
+        .source_resource()
+        .with(sys_root)?;
+    let parent = archive
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent_canon = std::fs::canonicalize(parent)
+        .source_resource()
+        .with(parent)?;
+    let mut inside = parent_canon.starts_with(&root);
+    if let Ok(meta) = std::fs::symlink_metadata(archive) {
+        if meta.file_type().is_symlink() {
+            return Err(MainReason::logic_detail(format!(
+                "输出归档路径不能是符号链接：{}",
+                archive.display()
+            )));
+        }
+        let file_canon = std::fs::canonicalize(archive)
+            .source_resource()
+            .with(archive)?;
+        inside = inside || file_canon.starts_with(&root);
+    }
+    if inside {
+        return Err(MainReason::logic_detail(format!(
+            "备份归档不能落在系统目录内：{}（会把归档自己收进去；用 ../<name>.tar.gz 或外部目录）",
+            archive.display()
+        )));
+    }
+    Ok(())
+}
+
+/// 创建归档文件；含私钥/凭据的备份只对属主可读（0600）。
+pub(crate) fn create_archive_file(path: &Path) -> MainResult<File> {
+    let file = File::create(path).source_resource().with(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .source_resource()
+            .with(path)?;
+    }
+    Ok(file)
+}
+
+fn write_system_archive(
+    tmp_archive: &Path,
+    sys_root: &Path,
+    rels: &[PathBuf],
+    manifest: &BackupManifest,
+) -> MainResult<()> {
+    let file = create_archive_file(tmp_archive)?;
+    let encoder = GzEncoder::new(file, Compression::default());
+    let mut tar = tar::Builder::new(encoder);
+    for rel in rels {
+        let abs = sys_root.join(rel);
+        let arc = rel.to_string_lossy().to_string();
+        append_entry(&mut tar, &abs, Path::new(&arc))?;
+    }
+    let manifest_bytes = serde_json::to_vec_pretty(manifest)
+        .map_err(|err| MainReason::logic_detail(format!("serialize backup manifest: {err}")))?;
+    let mut header = tar::Header::new_gnu();
+    header.set_size(manifest_bytes.len() as u64);
+    header.set_mode(0o600);
+    tar.append_data(&mut header, BACKUP_MANIFEST_PATH, manifest_bytes.as_slice())
+        .map_err(|err| MainReason::logic_detail(format!("tar add manifest: {err}")))?;
+    let encoder = tar
+        .into_inner()
+        .map_err(|err| MainReason::logic_detail(format!("tar finish failed: {err}")))?;
+    let file = encoder
+        .finish()
+        .map_err(|err| MainReason::logic_detail(format!("gzip finish failed: {err}")))?;
+    file.sync_all()
+        .map_err(|err| MainReason::logic_detail(format!("fsync backup archive failed: {err}")))?;
+    Ok(())
 }
 
 /// 项目侧声明解析出的单个系统选取（尚未编译成 glob）。
@@ -168,7 +382,7 @@ pub fn backup_systems(
     let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let archive = target.join(format!("{project_name}-{ts}.tar.gz"));
 
-    let file = File::create(&archive).source_resource().with(&archive)?;
+    let file = create_archive_file(&archive)?;
     let encoder = GzEncoder::new(file, Compression::default());
     let mut tar = tar::Builder::new(encoder);
 
@@ -220,6 +434,19 @@ pub fn restore(project_root: &Path, archive: &Path, dry_run: bool) -> MainResult
         )));
     }
 
+    // 新格式归档带 sha256 清单；校验失败不合并任何文件。旧归档无清单则保持兼容。
+    let manifest_file = tmp.join(BACKUP_MANIFEST_PATH);
+    if manifest_file.exists() {
+        if let Err(err) = verify_backup_manifest(&tmp, &manifest_file) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::remove_file(&manifest_file) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(MainReason::logic_detail(format!("清理归档清单失败：{err}")));
+        }
+    }
+
     let mut entries = Vec::new();
     for top in std::fs::read_dir(&tmp).source_resource().with(&tmp)? {
         let top = top.source_resource()?;
@@ -244,7 +471,7 @@ pub fn restore(project_root: &Path, archive: &Path, dry_run: bool) -> MainResult
     })
 }
 
-/// 列出归档里的条目（相对路径），用于 `prj restore --list`。
+/// 列出归档里的条目（相对路径），用于 `prj restore --list` / `sys restore --list`。
 pub fn list_archive(archive: &Path) -> MainResult<Vec<String>> {
     let file = File::open(archive).source_resource().with(archive)?;
     let mut ar = tar::Archive::new(GzDecoder::new(file));
@@ -252,11 +479,94 @@ pub fn list_archive(archive: &Path) -> MainResult<Vec<String>> {
     for e in ar.entries().source_resource().with(archive)? {
         let e = e.source_resource()?;
         if let Ok(p) = e.path() {
-            out.push(p.to_string_lossy().to_string());
+            let text = p.to_string_lossy().to_string();
+            if text != BACKUP_MANIFEST_PATH {
+                out.push(text);
+            }
         }
     }
     out.sort();
     Ok(out)
+}
+
+/// 校验归档内嵌清单：所有文件必须匹配 sha256/大小，且不能含清单外条目。
+fn verify_backup_manifest(tmp: &Path, manifest_file: &Path) -> MainResult<()> {
+    let text = std::fs::read_to_string(manifest_file)
+        .source_resource()
+        .with(manifest_file)?;
+    let manifest: BackupManifest = serde_json::from_str(&text)
+        .map_err(|err| MainReason::logic_detail(format!("解析备份清单失败：{err}")))?;
+    if manifest.version != BACKUP_MANIFEST_VERSION {
+        return Err(MainReason::logic_detail(format!(
+            "不支持的备份清单版本：{}",
+            manifest.version
+        )));
+    }
+    let mut expected = BTreeSet::new();
+    for entry in &manifest.entries {
+        if !is_safe_relative(&entry.path) {
+            return Err(MainReason::logic_detail(format!(
+                "备份清单包含不安全路径：{}",
+                entry.path
+            )));
+        }
+        if !expected.insert(entry.path.clone()) {
+            return Err(MainReason::logic_detail(format!(
+                "备份清单包含重复条目：{}",
+                entry.path
+            )));
+        }
+        let abs = tmp.join(&entry.path);
+        if std::fs::symlink_metadata(&abs).is_err() {
+            return Err(MainReason::logic_detail(format!(
+                "备份清单条目缺失：{}",
+                entry.path
+            )));
+        }
+        let info = entry_info(&entry.path, &abs)?;
+        if info.size != entry.size || info.sha256 != entry.sha256 {
+            return Err(MainReason::logic_detail(format!(
+                "备份条目校验失败：{}（sha256/大小与清单不一致）",
+                entry.path
+            )));
+        }
+    }
+    // 清单外文件不能一并还原（防止归档额外注入）。
+    for entry in walkdir::WalkDir::new(tmp).into_iter() {
+        let entry =
+            entry.map_err(|e| MainReason::logic_detail(format!("walk restore temp: {e}")))?;
+        let ft = entry.file_type();
+        if !(ft.is_file() || ft.is_symlink()) {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(tmp)
+            .map_err(|e| MainReason::logic_detail(format!("strip restore temp: {e}")))?;
+        let rel_text = rel.to_string_lossy().to_string();
+        if rel_text == BACKUP_MANIFEST_PATH {
+            continue;
+        }
+        if !expected.contains(&rel_text) {
+            return Err(MainReason::logic_detail(format!(
+                "备份归档包含清单外条目：{rel_text}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_safe_relative(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let candidate = Path::new(path);
+    if candidate.is_absolute() {
+        return false;
+    }
+    candidate
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
 }
 
 /// 归档里 `path`（相对项目根的路径）在 `sys_root` 下对应的文件。
@@ -745,6 +1055,221 @@ mod tests {
         .unwrap();
         let listed = list_archive(&report.archive).unwrap();
         assert_eq!(listed, vec!["web-stack/configs/state/store.db".to_string()]);
+    }
+
+    #[test]
+    fn test_system_backup_round_trip_flags_secrets_and_uses_relative_entries() {
+        let tmp = TempDir::new().unwrap();
+        let sys_root = tmp.path().join("demo-stack");
+        std::fs::create_dir_all(sys_root.join("identity/cred/signing/roots")).unwrap();
+        std::fs::create_dir_all(sys_root.join("configs/cred")).unwrap();
+        std::fs::write(
+            sys_root.join("sys-prj.yml"),
+            "test_envs:\n  dep_root: ''\n  deps: []\nbackup:\n  - configs\n  - identity/cred/signing\n",
+        )
+        .unwrap();
+        std::fs::write(sys_root.join("configs/cred/cred.toml"), "x=1\n").unwrap();
+        std::fs::write(
+            sys_root.join("identity/cred/signing/roots/root-2.key"),
+            "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sys_root.join("identity/cred/signing/issuer-roots.json"),
+            r#"{"roots":[]}"#,
+        )
+        .unwrap();
+
+        let report = backup_system_root(&sys_root, None, 10).unwrap();
+        assert_eq!(report.archive.parent(), Some(tmp.path()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&report.archive)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+                "含私钥的备份归档必须是 0600"
+            );
+        }
+        let paths: Vec<&str> = report.entries.iter().map(|e| e.path.as_str()).collect();
+        assert!(paths.contains(&"configs/cred/cred.toml"));
+        assert!(paths.contains(&"identity/cred/signing/roots/root-2.key"));
+        assert_eq!(report.secret_entries().count(), 1);
+        assert!(
+            report
+                .secret_entries()
+                .next()
+                .unwrap()
+                .path
+                .ends_with("root-2.key")
+        );
+        let listed = list_archive(&report.archive).unwrap();
+        assert!(listed.contains(&"identity/cred/signing/issuer-roots.json".to_string()));
+        assert!(
+            !listed.iter().any(|p| p.contains("manifest")),
+            "内部清单不应出现在 list 输出：{listed:?}"
+        );
+
+        // 模拟身份/签名目录丢失，再从系统级归档恢复。
+        std::fs::remove_dir_all(sys_root.join("identity")).unwrap();
+        let restored = restore(&sys_root, &report.archive, false).unwrap();
+        assert_eq!(restored.entries, vec!["configs", "identity"]);
+        assert!(
+            std::fs::read_to_string(sys_root.join("identity/cred/signing/roots/root-2.key"))
+                .unwrap()
+                .contains("PRIVATE KEY")
+        );
+        assert!(
+            !sys_root.join(".gops-backup-manifest.json").exists(),
+            "内部清单不得还原到系统目录"
+        );
+    }
+
+    #[test]
+    fn test_system_backup_refuses_archive_inside_system_root() {
+        let tmp = TempDir::new().unwrap();
+        let sys_root = tmp.path().join("demo-stack");
+        std::fs::create_dir_all(sys_root.join("configs")).unwrap();
+        std::fs::write(
+            sys_root.join("sys-prj.yml"),
+            "test_envs:\n  dep_root: ''\n  deps: []\nbackup:\n  - configs\n",
+        )
+        .unwrap();
+        std::fs::write(sys_root.join("configs/a.txt"), "a").unwrap();
+
+        // 绝对路径落在系统根内 → 拒绝（否则归档会把自己收进去）。
+        let inside = sys_root.join("backup.tar.gz");
+        let err = backup_system_root(&sys_root, Some(&inside), 10).unwrap_err();
+        assert!(format!("{err}").contains("不能落在系统目录内"), "{err}");
+        assert!(!inside.exists());
+
+        // 相对路径同样按系统根解析，默认会落进系统根 → 拒绝。
+        let err = backup_system_root(&sys_root, Some(Path::new("backup.tar.gz")), 10).unwrap_err();
+        assert!(format!("{err}").contains("不能落在系统目录内"), "{err}");
+        assert!(!sys_root.join("backup.tar.gz").exists());
+
+        // `../` 落到上一级目录 → 允许。
+        let report =
+            backup_system_root(&sys_root, Some(Path::new("../outside.tar.gz")), 10).unwrap();
+        assert_eq!(report.archive, tmp.path().join("outside.tar.gz"));
+    }
+
+    #[test]
+    fn test_system_backup_restore_rejects_tampered_or_extra_entries() {
+        let tmp = TempDir::new().unwrap();
+        let sys_root = tmp.path().join("demo-stack");
+        std::fs::create_dir_all(sys_root.join("configs")).unwrap();
+        std::fs::write(
+            sys_root.join("sys-prj.yml"),
+            "test_envs:\n  dep_root: ''\n  deps: []\nbackup:\n  - configs\n",
+        )
+        .unwrap();
+        std::fs::write(sys_root.join("configs/a.txt"), "original").unwrap();
+        let report = backup_system_root(&sys_root, None, 10).unwrap();
+
+        let scratch = tmp.path().join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let file = File::open(&report.archive).unwrap();
+        let mut ar = tar::Archive::new(GzDecoder::new(file));
+        ar.unpack(&scratch).unwrap();
+
+        // 篡改一个已入清单的文件并重打归档。
+        std::fs::write(scratch.join("configs/a.txt"), "tampered").unwrap();
+        let tampered = tmp.path().join("tampered.tar.gz");
+        repack_dir(&scratch, &tampered);
+        std::fs::remove_dir_all(sys_root.join("configs")).unwrap();
+        let err = restore(&sys_root, &tampered, false).unwrap_err();
+        assert!(format!("{err}").contains("校验失败"), "{err}");
+        assert!(
+            !sys_root.join("configs/a.txt").exists(),
+            "校验失败不得部分还原"
+        );
+
+        // 清单外条目注入。
+        let scratch2 = tmp.path().join("scratch2");
+        std::fs::create_dir_all(&scratch2).unwrap();
+        let file = File::open(&report.archive).unwrap();
+        let mut ar = tar::Archive::new(GzDecoder::new(file));
+        ar.unpack(&scratch2).unwrap();
+        std::fs::write(scratch2.join("extra.txt"), "injected").unwrap();
+        let injected = tmp.path().join("injected.tar.gz");
+        repack_dir(&scratch2, &injected);
+        let err = restore(&sys_root, &injected, false).unwrap_err();
+        assert!(format!("{err}").contains("清单外条目"), "{err}");
+        assert!(!sys_root.join("extra.txt").exists());
+    }
+
+    #[test]
+    fn test_system_backup_keeps_newest_archives() {
+        let tmp = TempDir::new().unwrap();
+        let sys_root = tmp.path().join("demo-stack");
+        std::fs::create_dir_all(sys_root.join("configs")).unwrap();
+        std::fs::write(
+            sys_root.join("sys-prj.yml"),
+            "test_envs:\n  dep_root: ''\n  deps: []\nbackup:\n  - configs\n",
+        )
+        .unwrap();
+        std::fs::write(sys_root.join("configs/a.txt"), "a").unwrap();
+        let old1 = tmp.path().join("demo-stack-backup-20200101-000000.tar.gz");
+        let old2 = tmp.path().join("demo-stack-backup-20200102-000000.tar.gz");
+        std::fs::write(&old1, b"old1").unwrap();
+        std::fs::write(&old2, b"old2").unwrap();
+
+        let report = backup_system_root(&sys_root, None, 2).unwrap();
+        assert_eq!(report.pruned, vec![old1]);
+        assert!(old2.exists());
+        assert!(report.archive.exists());
+    }
+
+    fn repack_dir(dir: &Path, archive: &Path) {
+        let file = File::create(archive).unwrap();
+        let encoder = GzEncoder::new(file, Compression::default());
+        let mut tar = tar::Builder::new(encoder);
+        let mut entries: Vec<_> = walkdir::WalkDir::new(dir)
+            .into_iter()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_type().is_file())
+            .collect();
+        entries.sort_by_key(|entry| entry.path().to_path_buf());
+        for entry in entries {
+            let rel = entry.path().strip_prefix(dir).unwrap();
+            tar.append_path_with_name(entry.path(), rel).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+
+    #[test]
+    fn test_system_backup_requires_backup_declaration() {
+        let tmp = TempDir::new().unwrap();
+        let sys_root = tmp.path().join("empty-stack");
+        std::fs::create_dir_all(&sys_root).unwrap();
+        std::fs::write(
+            sys_root.join("sys-prj.yml"),
+            "test_envs:\n  dep_root: ''\n  deps: []\n",
+        )
+        .unwrap();
+        let err = backup_system_root(&sys_root, None, 10).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("backup"), "{msg}");
+    }
+
+    #[test]
+    fn test_system_backup_errors_when_backup_patterns_match_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let sys_root = tmp.path().join("empty-pattern-stack");
+        std::fs::create_dir_all(&sys_root).unwrap();
+        std::fs::write(
+            sys_root.join("sys-prj.yml"),
+            "test_envs:\n  dep_root: ''\n  deps: []\nbackup:\n  - missing-dir\n",
+        )
+        .unwrap();
+        let err = backup_system_root(&sys_root, None, 10).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("没有命中任何文件"), "{msg}");
     }
 
     #[test]

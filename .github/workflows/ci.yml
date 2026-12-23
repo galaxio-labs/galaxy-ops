@@ -14,9 +14,12 @@ jobs:
   test:
     name: Test
     runs-on: ${{ matrix.os }}
+    # macOS 测试为可选（runner 容量受限时不阻断 Linux 门禁）。
+    continue-on-error: ${{ matrix.os == 'macos-26' }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-24.04]
+        os: [ubuntu-24.04, macos-26]
         rust: [stable, beta]
     steps:
       - uses: actions/checkout@v7

@@ -20,20 +20,18 @@ jobs:
       id-token: write
     strategy:
       matrix:
-        # 固定平台矩阵：三份制品同版本齐备，供控制中心稳定解析。
+        # 固定平台矩阵：两份 Linux musl 制品同版本齐备，供控制中心稳定解析。
         # Linux 统一用 musl 静态链接（跨发行版/容器通用，不再出 glibc 制品）。
+        # 暂不出 macOS 制品（托管 macOS arm64 runner 容量受限，构建常排队失败）。
         target:
           - x86_64-unknown-linux-musl
           - aarch64-unknown-linux-musl
-          - aarch64-apple-darwin
         rustup_toolchain: [stable]
         include:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-musl
           - os: ubuntu-22.04
             target: aarch64-unknown-linux-musl
-          - os: macos-26
-            target: aarch64-apple-darwin
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -216,9 +214,9 @@ jobs:
           # 待客户端铺开后移除别名（见 wp-update/docs/wp-self-update-platform-target.zh-CN.md）。
           jq -c '
             [ .assets[]
-              | select(.name | test("^galaxy-ops-v[^/]+-(x86_64-unknown-linux-musl|aarch64-unknown-linux-musl|aarch64-apple-darwin)\\.tar\\.gz$"))
+              | select(.name | test("^galaxy-ops-v[^/]+-(x86_64-unknown-linux-musl|aarch64-unknown-linux-musl)\\.tar\\.gz$"))
               | {
-                  key: (.name | capture("-(?<target>x86_64-unknown-linux-musl|aarch64-unknown-linux-musl|aarch64-apple-darwin)\\.tar\\.gz$").target),
+                  key: (.name | capture("-(?<target>x86_64-unknown-linux-musl|aarch64-unknown-linux-musl)\\.tar\\.gz$").target),
                   value: {
                     url: .browser_download_url,
                     sha256: ((.digest // "") | sub("^sha256:"; "") | ascii_downcase)

@@ -5,6 +5,16 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，
 并且本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.12.1-alpha] - 2026-12-23
+
+### 修复
+
+- **备份不再因并发删除瞬态文件失败**：`gops prj backup` / `contract export` / `sys backup` 在写入阶段
+  遇到 `ENOENT`（如守护进程清理任务目录）会跳过该文件并给出提示，而不是整次备份失败；
+  系统级备份清单按**实际写入**的条目生成，恢复时的清单校验仍保持严格。
+- **`prj backup` / `contract export` 归档改为原子写入**：先写同目录临时文件 + fsync 再 `rename`，
+  失败不会留下半截归档（与 `sys backup` 一致）。
+
 ## [2.12.0-alpha] - 2026-12-20
 
 ### 新增

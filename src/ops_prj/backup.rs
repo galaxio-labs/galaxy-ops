@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::const_vars::SYS_PRJ_CONF_FILE_V2;
-use crate::error::MainReason;
+use crate::error::{MainError, MainReason};
 use crate::ops_prj::prelude::*;
 use crate::ops_prj::project::OpsProject;
 use crate::project::expand_process_env;
@@ -139,46 +139,27 @@ pub fn backup_system_root(
             conf_file.display()
         )));
     }
-    let mut entries = Vec::with_capacity(rels.len());
-    for rel in &rels {
-        let abs = sys_root.join(rel);
-        let arc = rel.to_string_lossy().to_string();
-        entries.push(entry_info(&arc, &abs)?);
-    }
-    let manifest = BackupManifest {
-        version: BACKUP_MANIFEST_VERSION,
-        entries: entries
-            .iter()
-            .map(|entry| BackupManifestEntry {
-                path: entry.path.clone(),
-                size: entry.size,
-                sha256: entry.sha256.clone(),
-            })
-            .collect(),
-    };
 
     // 先写同目录临时文件 + fsync + rename；失败不留半截归档。
-    let file_name = archive
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("backup.tar.gz");
-    let tmp_archive = out_dir.join(format!(
-        ".{file_name}.tmp.{}.{}",
-        std::process::id(),
-        chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
-    ));
-    if let Err(err) = write_system_archive(&tmp_archive, sys_root, &rels, &manifest) {
-        let _ = std::fs::remove_file(&tmp_archive);
-        return Err(err);
-    }
-    if let Err(err) = std::fs::rename(&tmp_archive, &archive) {
+    let tmp_archive = temp_archive_path(&archive)?;
+    let (entries, skipped) = match write_system_archive(&tmp_archive, sys_root, &rels) {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_archive);
+            return Err(err);
+        }
+    };
+    if entries.is_empty() {
         let _ = std::fs::remove_file(&tmp_archive);
         return Err(MainReason::logic_detail(format!(
-            "rename {} -> {} failed: {err}",
-            tmp_archive.display(),
-            archive.display()
+            "{} 的 `backup:` 命中文件在备份期间全部消失，未生成归档",
+            conf_file.display()
         )));
     }
+    if skipped > 0 {
+        println!("提示：跳过 {skipped} 个备份期间消失的瞬态文件");
+    }
+    rename_temp_archive(&tmp_archive, &archive)?;
     let pruned = prune_prefixed(&archive, &format!("{sys_name}-backup-"), keep)?;
     Ok(BackupReport {
         archive,
@@ -251,27 +232,37 @@ pub(crate) fn create_archive_file(path: &Path) -> MainResult<File> {
     Ok(file)
 }
 
-fn write_system_archive(
-    tmp_archive: &Path,
-    sys_root: &Path,
-    rels: &[PathBuf],
-    manifest: &BackupManifest,
-) -> MainResult<()> {
-    let file = create_archive_file(tmp_archive)?;
-    let encoder = GzEncoder::new(file, Compression::default());
-    let mut tar = tar::Builder::new(encoder);
-    for rel in rels {
-        let abs = sys_root.join(rel);
-        let arc = rel.to_string_lossy().to_string();
-        append_entry(&mut tar, &abs, Path::new(&arc))?;
+/// 归档的同目录临时路径：先写临时文件、fsync，再 `rename` 到目标，失败不留半截。
+pub(crate) fn temp_archive_path(archive: &Path) -> MainResult<PathBuf> {
+    let out_dir = archive
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let file_name = archive
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("backup.tar.gz");
+    Ok(out_dir.join(format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+    )))
+}
+
+pub(crate) fn rename_temp_archive(tmp: &Path, archive: &Path) -> MainResult<()> {
+    if let Err(err) = std::fs::rename(tmp, archive) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(MainReason::logic_detail(format!(
+            "rename {} -> {} failed: {err}",
+            tmp.display(),
+            archive.display()
+        )));
     }
-    let manifest_bytes = serde_json::to_vec_pretty(manifest)
-        .map_err(|err| MainReason::logic_detail(format!("serialize backup manifest: {err}")))?;
-    let mut header = tar::Header::new_gnu();
-    header.set_size(manifest_bytes.len() as u64);
-    header.set_mode(0o600);
-    tar.append_data(&mut header, BACKUP_MANIFEST_PATH, manifest_bytes.as_slice())
-        .map_err(|err| MainReason::logic_detail(format!("tar add manifest: {err}")))?;
+    Ok(())
+}
+
+/// 结束 tar/gzip 写入并 fsync；调用方再 `rename` 到最终目标。
+pub(crate) fn finish_archive(tar: tar::Builder<GzEncoder<File>>) -> MainResult<()> {
     let encoder = tar
         .into_inner()
         .map_err(|err| MainReason::logic_detail(format!("tar finish failed: {err}")))?;
@@ -281,6 +272,49 @@ fn write_system_archive(
     file.sync_all()
         .map_err(|err| MainReason::logic_detail(format!("fsync backup archive failed: {err}")))?;
     Ok(())
+}
+
+/// 写入系统级归档；清单按**实际写入**的条目生成（跳过备份期间消失的瞬态文件）。
+///
+/// 返回 `(实际写入的条目, 跳过数量)`；`entries` 用于结果报告。
+fn write_system_archive(
+    tmp_archive: &Path,
+    sys_root: &Path,
+    rels: &[PathBuf],
+) -> MainResult<(Vec<BackupEntry>, usize)> {
+    let file = create_archive_file(tmp_archive)?;
+    let encoder = GzEncoder::new(file, Compression::default());
+    let mut tar = tar::Builder::new(encoder);
+    let mut entries = Vec::with_capacity(rels.len());
+    let mut skipped = 0usize;
+    for rel in rels {
+        let abs = sys_root.join(rel);
+        let arc = rel.to_string_lossy().to_string();
+        match append_backup_entry(&mut tar, &abs, &arc)? {
+            Some(info) => entries.push(info),
+            None => skipped += 1,
+        }
+    }
+    let manifest = BackupManifest {
+        version: BACKUP_MANIFEST_VERSION,
+        entries: entries
+            .iter()
+            .map(|entry| BackupManifestEntry {
+                path: entry.path.clone(),
+                size: entry.size,
+                sha256: entry.sha256.clone(),
+            })
+            .collect(),
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|err| MainReason::logic_detail(format!("serialize backup manifest: {err}")))?;
+    let mut header = tar::Header::new_gnu();
+    header.set_size(manifest_bytes.len() as u64);
+    header.set_mode(0o600);
+    tar.append_data(&mut header, BACKUP_MANIFEST_PATH, manifest_bytes.as_slice())
+        .map_err(|err| MainReason::logic_detail(format!("tar add manifest: {err}")))?;
+    finish_archive(tar)?;
+    Ok((entries, skipped))
 }
 
 /// 项目侧声明解析出的单个系统选取（尚未编译成 glob）。
@@ -381,27 +415,44 @@ pub fn backup_systems(
     ensure_path(target).source_resource().with(target)?;
     let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let archive = target.join(format!("{project_name}-{ts}.tar.gz"));
+    // 先写同目录临时文件 + fsync + rename；失败不留半截归档。
+    let tmp_archive = temp_archive_path(&archive)?;
+    let build = (|| -> MainResult<(Vec<BackupEntry>, usize)> {
+        let file = create_archive_file(&tmp_archive)?;
+        let encoder = GzEncoder::new(file, Compression::default());
+        let mut tar = tar::Builder::new(encoder);
 
-    let file = create_archive_file(&archive)?;
-    let encoder = GzEncoder::new(file, Compression::default());
-    let mut tar = tar::Builder::new(encoder);
-
-    let mut entries = Vec::new();
-    for sys in systems {
-        let sys_root = project_root.join(&sys.name);
-        if !sys_root.is_dir() {
-            println!("跳过 {}：未导入", sys.name);
-            continue;
+        let mut entries = Vec::new();
+        let mut skipped = 0usize;
+        for sys in systems {
+            let sys_root = project_root.join(&sys.name);
+            if !sys_root.is_dir() {
+                println!("跳过 {}：未导入", sys.name);
+                continue;
+            }
+            for rel in collect_matching(&sys_root, &sys.include, &sys.exclude)? {
+                let abs = sys_root.join(&rel);
+                let arc_name = format!("{}/{}", sys.name, rel.to_string_lossy());
+                match append_backup_entry(&mut tar, &abs, &arc_name)? {
+                    Some(info) => entries.push(info),
+                    None => skipped += 1,
+                }
+            }
         }
-        for rel in collect_matching(&sys_root, &sys.include, &sys.exclude)? {
-            let abs = sys_root.join(&rel);
-            let arc_name = format!("{}/{}", sys.name, rel.to_string_lossy());
-            append_entry(&mut tar, &abs, Path::new(&arc_name))?;
-            entries.push(entry_info(&arc_name, &abs)?);
+        finish_archive(tar)?;
+        Ok((entries, skipped))
+    })();
+    let (entries, skipped) = match build {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_archive);
+            return Err(err);
         }
+    };
+    if skipped > 0 {
+        println!("提示：跳过 {skipped} 个备份期间消失的瞬态文件");
     }
-    tar.finish()
-        .map_err(|e| MainReason::logic_detail(format!("tar finish failed: {e}")))?;
+    rename_temp_archive(&tmp_archive, &archive)?;
 
     let pruned = prune_prefixed(&archive, &format!("{project_name}-"), keep)?;
     Ok(BackupReport {
@@ -607,9 +658,14 @@ const SECRET_SCAN_CAP: usize = 1024 * 1024;
 /// 一个条目的信息：**流式计算** sha256（不把整个文件读进内存），私钥只在文件头判。
 /// 符号链接不算目标文件内容，而是对**链接目标字符串**取摘要（与 `same_bytes` 同口径）。
 fn entry_info(arc_name: &str, abs: &Path) -> MainResult<BackupEntry> {
-    let meta = std::fs::symlink_metadata(abs).source_resource().with(abs)?;
+    entry_info_io(arc_name, abs).map_err(|err| io_failure(abs, &err))
+}
+
+/// 与 `entry_info` 同逻辑，但保留 `io::ErrorKind`，供备份写入路径区分「并发删除」。
+fn entry_info_io(arc_name: &str, abs: &Path) -> std::io::Result<BackupEntry> {
+    let meta = std::fs::symlink_metadata(abs)?;
     if meta.file_type().is_symlink() {
-        let target = std::fs::read_link(abs).source_resource().with(abs)?;
+        let target = std::fs::read_link(abs)?;
         let bytes = target.to_string_lossy();
         return Ok(BackupEntry {
             path: arc_name.to_string(),
@@ -619,14 +675,12 @@ fn entry_info(arc_name: &str, abs: &Path) -> MainResult<BackupEntry> {
         });
     }
 
-    let mut f = File::open(abs).source_resource().with(abs)?;
+    let mut f = File::open(abs)?;
     // 先读一段头部用于私钥扫描（连续一段，避免标记跨缓冲被切断），再流式哈希剩余部分
     let mut head = vec![0u8; SECRET_SCAN_CAP];
     let mut head_len = 0usize;
     while head_len < head.len() {
-        let n = std::io::Read::read(&mut f, &mut head[head_len..])
-            .source_resource()
-            .with(abs)?;
+        let n = std::io::Read::read(&mut f, &mut head[head_len..])?;
         if n == 0 {
             break;
         }
@@ -640,9 +694,7 @@ fn entry_info(arc_name: &str, abs: &Path) -> MainResult<BackupEntry> {
     let mut size = head_len as u64;
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = std::io::Read::read(&mut f, &mut buf)
-            .source_resource()
-            .with(abs)?;
+        let n = std::io::Read::read(&mut f, &mut buf)?;
         if n == 0 {
             break;
         }
@@ -655,6 +707,14 @@ fn entry_info(arc_name: &str, abs: &Path) -> MainResult<BackupEntry> {
         sha256: hex(&hasher.finalize()),
         secret,
     })
+}
+
+fn io_failure(path: &Path, err: &std::io::Error) -> MainError {
+    MainReason::resource_detail(format!("{}: {err}", path.display()))
+}
+
+fn is_not_found(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::NotFound
 }
 
 /// 只看内容里有没有私钥标记，不做精确格式判断 —— 目的是提醒，不是证明。
@@ -672,29 +732,62 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
-/// 写入一个条目（文件 / 符号链接；目录不入归档，解包时按需创建）。
-pub(crate) fn append_entry<W: std::io::Write>(
+/// 写入一个条目（文件 / 符号链接；目录不入归档，解包时按需创建），保留 `io::ErrorKind`。
+fn append_entry_io<W: std::io::Write>(
     tar: &mut tar::Builder<W>,
     abs: &Path,
     name: &Path,
-) -> MainResult<()> {
-    let meta = std::fs::symlink_metadata(abs).source_resource().with(abs)?;
+) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(abs)?;
     if meta.file_type().is_symlink() {
-        let target = std::fs::read_link(abs).source_resource().with(abs)?;
+        let target = std::fs::read_link(abs)?;
         let mut header = tar::Header::new_gnu();
         header.set_entry_type(tar::EntryType::Symlink);
         header.set_size(0);
         header.set_mode(0o777);
         header
             .set_link_name(&target)
-            .map_err(|e| MainReason::logic_detail(format!("set_link_name: {e}")))?;
-        tar.append_data(&mut header, name, std::io::empty())
-            .map_err(|e| MainReason::logic_detail(format!("tar add {}: {e}", name.display())))?;
+            .map_err(|e| std::io::Error::other(format!("set_link_name: {e}")))?;
+        tar.append_data(&mut header, name, std::io::empty())?;
     } else {
-        tar.append_path_with_name(abs, name)
-            .map_err(|e| MainReason::logic_detail(format!("tar add {}: {e}", name.display())))?;
+        tar.append_path_with_name(abs, name)?;
     }
     Ok(())
+}
+
+/// 备份写入路径：文件在遍历后被并发删除（`ENOENT`）时返回 `Ok(false)` 跳过；
+/// 其它错误照常失败。
+pub(crate) fn append_entry_tolerant<W: std::io::Write>(
+    tar: &mut tar::Builder<W>,
+    abs: &Path,
+    name: &Path,
+) -> MainResult<bool> {
+    match append_entry_io(tar, abs, name) {
+        Ok(()) => Ok(true),
+        Err(err) if is_not_found(&err) => Ok(false),
+        Err(err) => Err(MainReason::logic_detail(format!(
+            "tar add {}: {err}",
+            name.display()
+        ))),
+    }
+}
+
+/// 备份写入路径：读条目信息并写入归档；期间文件消失（`ENOENT`）则返回 `Ok(None)` 跳过。
+fn append_backup_entry<W: std::io::Write>(
+    tar: &mut tar::Builder<W>,
+    abs: &Path,
+    arc_name: &str,
+) -> MainResult<Option<BackupEntry>> {
+    let info = match entry_info_io(arc_name, abs) {
+        Ok(info) => info,
+        Err(err) if is_not_found(&err) => return Ok(None),
+        Err(err) => return Err(io_failure(abs, &err)),
+    };
+    match append_entry_io(tar, abs, Path::new(arc_name)) {
+        Ok(()) => Ok(Some(info)),
+        Err(err) if is_not_found(&err) => Ok(None),
+        Err(err) => Err(io_failure(Path::new(arc_name), &err)),
+    }
 }
 
 /// 保留最新 `keep` 份**文件名以 `prefix` 开头**的 `*.tar.gz`，其余删除；返回被删的路径。
@@ -1223,6 +1316,105 @@ mod tests {
         assert_eq!(report.pruned, vec![old1]);
         assert!(old2.exists());
         assert!(report.archive.exists());
+    }
+
+    /// 备份写入阶段：文件被并发删除（`ENOENT`）时跳过该条目，其余条目照常入档。
+    #[test]
+    fn test_backup_write_skips_vanished_entries() {
+        let tmp = TempDir::new().unwrap();
+        let keep = tmp.path().join("keep.txt");
+        std::fs::write(&keep, b"keep").unwrap();
+        let gone = tmp.path().join("gone.jsonl");
+        let archive = tmp.path().join("out.tar.gz");
+
+        let file = create_archive_file(&archive).unwrap();
+        let encoder = GzEncoder::new(file, Compression::default());
+        let mut tar = tar::Builder::new(encoder);
+        assert!(
+            append_backup_entry(&mut tar, &keep, "sys/keep.txt")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            append_backup_entry(&mut tar, &gone, "sys/gone.jsonl")
+                .unwrap()
+                .is_none(),
+            "并发消失的文件应被跳过，而不是让整次备份失败"
+        );
+        assert!(
+            !append_entry_tolerant(&mut tar, &gone, Path::new("sys/gone.jsonl")).unwrap(),
+            "契约导出共用的宽容写入也应跳过消失文件"
+        );
+        finish_archive(tar).unwrap();
+
+        assert_eq!(list_archive(&archive).unwrap(), vec!["sys/keep.txt"]);
+        // 严格校验路径不宽容：缺文件仍然报错。
+        assert!(entry_info("sys/gone.jsonl", &gone).is_err());
+    }
+
+    /// 系统级备份：清单按实际写入条目生成，消失文件不影响还原校验。
+    #[test]
+    fn test_system_backup_skips_vanished_file_and_restore_still_verifies() {
+        let tmp = TempDir::new().unwrap();
+        let sys_root = tmp.path().join("demo-stack");
+        std::fs::create_dir_all(sys_root.join("configs/state")).unwrap();
+        std::fs::write(sys_root.join("configs/state/a.txt"), "a").unwrap();
+        std::fs::write(sys_root.join("configs/state/b.txt"), "b").unwrap();
+        let rels = vec![
+            PathBuf::from("configs/state/a.txt"),
+            PathBuf::from("configs/state/transient.jsonl"),
+            PathBuf::from("configs/state/b.txt"),
+        ];
+        let archive = tmp.path().join("demo-backup.tar.gz");
+        let tmp_archive = temp_archive_path(&archive).unwrap();
+
+        let (entries, skipped) = write_system_archive(&tmp_archive, &sys_root, &rels).unwrap();
+        assert_eq!(skipped, 1, "消失的瞬态文件被跳过");
+        assert_eq!(entries.len(), 2);
+        assert!(!entries.iter().any(|e| e.path.contains("transient")));
+        rename_temp_archive(&tmp_archive, &archive).unwrap();
+
+        std::fs::remove_dir_all(sys_root.join("configs")).unwrap();
+        restore(&sys_root, &archive, false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(sys_root.join("configs/state/a.txt")).unwrap(),
+            "a"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sys_root.join("configs/state/b.txt")).unwrap(),
+            "b"
+        );
+        assert!(!sys_root.join("configs/state/transient.jsonl").exists());
+    }
+
+    /// 项目级备份成功时不留临时归档；rename 失败时清理临时文件、目标不落残件。
+    #[test]
+    fn test_archive_is_written_atomically_and_cleans_tmp_on_failure() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("site");
+        let out = tmp.path().join("backup");
+        std::fs::create_dir_all(&root).unwrap();
+        make_site(&root, "web-stack");
+
+        let report =
+            backup_systems("cust", &root, &[sel("web-stack", &["configs"])], &out, 10).unwrap();
+        assert!(report.archive.exists());
+        let leftovers: Vec<String> = std::fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftovers={leftovers:?}");
+
+        // rename 失败（目标被同名目录占着）：临时文件要清掉，目标路径不能出一个半截归档。
+        let blocked = tmp.path().join("blocked.tar.gz");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let staged = temp_archive_path(&blocked).unwrap();
+        std::fs::write(&staged, b"partial").unwrap();
+        let err = rename_temp_archive(&staged, &blocked).unwrap_err();
+        assert!(format!("{err}").contains("rename"), "{err}");
+        assert!(!staged.exists(), "失败必须清理临时文件");
+        assert!(blocked.is_dir(), "目标不能被当作半截归档覆盖");
     }
 
     fn repack_dir(dir: &Path, archive: &Path) {

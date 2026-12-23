@@ -12,9 +12,10 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 
 use crate::const_vars::SYS_PRJ_CONF_FILE_V2;
-use crate::error::MainReason;
+
 use crate::ops_prj::backup::{
-    append_entry, collect_matching, create_archive_file, prune_prefixed, restore,
+    append_entry_tolerant, collect_matching, create_archive_file, finish_archive, prune_prefixed,
+    rename_temp_archive, restore, temp_archive_path,
 };
 use crate::ops_prj::prelude::*;
 use crate::ops_prj::project::OpsProject;
@@ -60,43 +61,61 @@ impl OpsProject {
         let name = self.conf().name();
         let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
         let archive = target.join(format!("{name}-contract-{ts}.tar.gz"));
+        // 先写同目录临时文件 + fsync + rename；失败不留半截归档。
+        let tmp_archive = temp_archive_path(&archive)?;
+        let build = (|| -> MainResult<(Vec<String>, usize)> {
+            let file = create_archive_file(&tmp_archive)?;
+            let encoder = GzEncoder::new(file, Compression::default());
+            let mut tar = tar::Builder::new(encoder);
 
-        let file = create_archive_file(&archive)?;
-        let encoder = GzEncoder::new(file, Compression::default());
-        let mut tar = tar::Builder::new(encoder);
-
-        let mut entries = Vec::new();
-        let mut seen: Vec<String> = Vec::new();
-        for sys in self.conf().sys_models() {
-            let name = sys.sys().name().clone();
-            // `sys_models` 可能对同一系统写多条（`prj diagnose` 会报重名）；按名去重，避免重复收。
-            if seen.contains(&name) {
-                continue;
+            let mut entries = Vec::new();
+            let mut skipped = 0usize;
+            let mut seen: Vec<String> = Vec::new();
+            for sys in self.conf().sys_models() {
+                let name = sys.sys().name().clone();
+                // `sys_models` 可能对同一系统写多条（`prj diagnose` 会报重名）；按名去重，避免重复收。
+                if seen.contains(&name) {
+                    continue;
+                }
+                seen.push(name.clone());
+                let sys_root = root.join(&name);
+                if !sys_root.is_dir() {
+                    println!("跳过 {name}：未导入");
+                    continue;
+                }
+                let conf_file = sys_root.join(SYS_PRJ_CONF_FILE_V2);
+                if !conf_file.exists() {
+                    continue;
+                }
+                let conf = SysConf::load_conf(&conf_file).source_resource()?;
+                if conf.contract().is_empty() {
+                    continue;
+                }
+                let patterns = compile_path_patterns(conf.contract(), "contract")?;
+                for rel in collect_matching(&sys_root, &patterns, &[])? {
+                    let abs = sys_root.join(&rel);
+                    let arc = format!("{name}/{}", rel.to_string_lossy());
+                    if append_entry_tolerant(&mut tar, &abs, Path::new(&arc))? {
+                        entries.push(arc);
+                    } else {
+                        skipped += 1;
+                    }
+                }
             }
-            seen.push(name.clone());
-            let sys_root = root.join(&name);
-            if !sys_root.is_dir() {
-                println!("跳过 {name}：未导入");
-                continue;
+            finish_archive(tar)?;
+            Ok((entries, skipped))
+        })();
+        let (mut entries, skipped) = match build {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_archive);
+                return Err(err);
             }
-            let conf_file = sys_root.join(SYS_PRJ_CONF_FILE_V2);
-            if !conf_file.exists() {
-                continue;
-            }
-            let conf = SysConf::load_conf(&conf_file).source_resource()?;
-            if conf.contract().is_empty() {
-                continue;
-            }
-            let patterns = compile_path_patterns(conf.contract(), "contract")?;
-            for rel in collect_matching(&sys_root, &patterns, &[])? {
-                let abs = sys_root.join(&rel);
-                let arc = format!("{name}/{}", rel.to_string_lossy());
-                append_entry(&mut tar, &abs, Path::new(&arc))?;
-                entries.push(arc);
-            }
+        };
+        if skipped > 0 {
+            println!("提示：契约导出期间跳过 {skipped} 个已消失的文件");
         }
-        tar.finish()
-            .map_err(|e| MainReason::logic_detail(format!("tar finish failed: {e}")))?;
+        rename_temp_archive(&tmp_archive, &archive)?;
         let pruned = prune_prefixed(&archive, &format!("{name}-contract-"), keep)?;
         entries.sort();
         Ok(ContractExportReport {
